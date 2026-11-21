@@ -1,0 +1,189 @@
+/**
+ * advisor.ts — M3 写管线教训侧: 每轮行为审查拨号(glm-5.3-flash, 单次)
+ *
+ * 输入(脱敏红线: 只有元数据, 永不含文件内容/代码段/凭据):
+ *   本轮工具序列 + 读管线已检出教训 + 活跃任务清单 + 已装载教训索引
+ * 输出(严格 JSON): { notes, drafts, counters }
+ *   notes → 读管线仲裁后注入(nextTurn, L2/L3 标头)
+ *   drafts → lessons 表 pending(必审批, severity 上限 high)
+ *   counters → 自动应用(failure 同步写 failure_log)
+ * 失败: 连续 3 次停用本会话; 单次超时 25s 丢当轮(宁缺勿乱)
+ */
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import {
+  type Lesson, getLesson, bumpLessonCounter, insertLessonDraft, writeFailureLog,
+  listActiveLessons, buildDetectorJson,
+} from "./db.ts";
+
+const MODEL_REF = { provider: "zai-coding-cn", id: "glm-5.3-flash" };
+
+function readJson(p: string): Record<string, unknown> | null {
+  try { return JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>; } catch { return null; }
+}
+
+export interface AdvisorNote { severity: string; kind: string; text: string; lessonId?: string }
+export interface AdvisorDraft { title: string; advice: string; severity?: string; keywords?: string[] }
+export interface AdvisorCounter { id: string; field: string; delta: number }
+export interface AdvisorResult { notes: AdvisorNote[]; drafts: AdvisorDraft[]; counters: AdvisorCounter[] }
+
+export interface AdvisorInput {
+  projectSlug: string;
+  turnActions: string[];        // 本轮工具序列(脱敏元数据, 每行一条)
+  detectorHits: string[];       // 读管线规则段已检出的教训 id
+  activeTaskLines: string[];    // 活跃任务清单(标题行)
+}
+
+const SYSTEM_PROMPT = `你是代码 agent 行为审查者(在途拨号, 结果异步注入)。基于行为元数据判断:
+1. notes: 本轮行为是否命中已知教训(lesson-hit, 引用 lessonId)、出现计划漂移/偷懒跳步苗头(drift)、**错误正在发生且可逆**(correct, 如改错对象/范围漂移坐实)或**错误正在发生且不可逆/复利扩大**(halt, 如即将删生产数据/绕过验证流程提交)。
+2. drafts: 是否该起草新教训(仅当发现反复会犯的模式); keywords=从行为序列提炼的 2-4 个触发关键词(词面匹配 bash 命令/文件路径, 如 "svn delete"/"生产库"), 供规则层本地命中, 给不了就省略。
+3. counters: 哪些教训该计数(本次命中 hit / 用户视角犯错 failure / 被参考 recall)。
+规则: 无事输出全空数组; lessonId 必须来自给定索引, 禁编造; 行为序列中 "bash! exit=N" 表示该命令非零退出失败; correct/halt 仅在证据坐实时报(误报代价=多一句插话, 漏报代价=事故, 但无事勿扰); text 一句话 ≤80 字, 对 correct/halt 用祈使句直接指令; draft.advice ≤3 行可执行指令; 不确定就不报。
+输出严格 JSON(无围栏无注释):
+{"notes":[{"severity":"low|medium|high","kind":"lesson-hit|drift|correct|halt","text":"…","lessonId":"l:…"}],"drafts":[{"title":"…","advice":"…","severity":"low|medium|high","keywords":["…"]}],"counters":[{"id":"l:…","field":"hit|failure|recall","delta":1}]}`;
+
+/** 从 flash 输出提取 JSON(容忍围栏/前后杂文, 复用通用层后补白名单校验) */
+function extractJson(text: string): AdvisorResult | null {
+  const raw = extractJsonGeneric<Record<string, unknown>>(text);
+  if (!raw) return null;
+  const notes = Array.isArray(raw.notes) ? raw.notes : [];
+  const drafts = Array.isArray(raw.drafts) ? raw.drafts : [];
+  const counters = Array.isArray(raw.counters) ? raw.counters : [];
+  if (notes.length + drafts.length + counters.length === 0) return { notes: [], drafts: [], counters: [] };
+  return { notes: notes as AdvisorNote[], drafts: drafts as AdvisorDraft[], counters: counters as AdvisorCounter[] };
+}
+
+/** 拨号: 返回解析后的结构; 抛错=失败(计一次) */
+export async function callAdvisor(input: AdvisorInput): Promise<AdvisorResult> {
+  const lessons = listActiveLessons(input.projectSlug);
+  const lessonIndex = lessons.map((l: Lesson) => `- ${l.id} [${l.severity}] ${l.title}`).join("\n") || "(无)";
+  const user = `【教训索引】\n${lessonIndex}\n\n【活跃任务】\n${input.activeTaskLines.join("\n") || "(无)"}\n\n【本轮行为序列(元数据)】\n${input.turnActions.join("\n") || "(无工具调用)"}\n\n【规则段已检出】\n${input.detectorHits.length ? input.detectorHits.join(", ") : "(无)"}`;
+  const text = await flashChat(SYSTEM_PROMPT, user, 800);
+  const parsed = extractJson(text);
+  if (!parsed) throw new Error(`JSON 解析失败: ${text.slice(0, 120)}`);
+  return parsed;
+}
+
+/** 落库: counters 自动应用(failure 同步写 failure_log); drafts → pending; 返回 draft id 供通知 */
+export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { appliedCounters: number; draftIds: string[]; failures: string[] } {
+  const failures: string[] = [];
+  let appliedCounters = 0;
+  for (const c of r.counters.slice(0, 10)) {
+    if (!c?.id || !["hit", "failure", "recall"].includes(c.field) || Number(c.delta) !== 1) continue;
+    const l = getLesson(c.id);
+    if (!l) { failures.push(`counter 无此教训 ${c.id}`); continue; }
+    bumpLessonCounter(c.id, c.field);
+    appliedCounters++;
+    if (c.field === "failure") {
+      writeFailureLog(projectSlug, c.id, null, r.notes.find((n) => n.lessonId === c.id)?.text ?? "advisor 判定");
+    }
+  }
+  const draftIds: string[] = [];
+  for (const d of r.drafts.slice(0, 2)) {
+    if (!d?.title || !d.advice) continue;
+    draftIds.push(insertLessonDraft(String(d.title).slice(0, 80), String(d.advice), String(d.severity ?? "medium"), projectSlug, buildDetectorJson(d.keywords)));
+  }
+  return { appliedCounters, draftIds, failures };
+}
+
+/** notes 校验: lessonId 必须真实存在; kind 白名单; 输出可注入集合 */
+export function sanitizeNotes(notes: AdvisorNote[]): AdvisorNote[] {
+  return notes
+    .filter((n) => n?.text && ["lesson-hit", "drift", "correct", "halt"].includes(n.kind))
+    .filter((n) => n.kind !== "lesson-hit" || (n.lessonId && existsLesson(n.lessonId)))
+    .slice(0, 6);
+}
+
+function existsLesson(id: string): boolean {
+  return !!getLesson(id);
+}
+
+// ---------- 任务末沉淀拨号(§3 知识侧, §2.7①) ----------
+
+export interface SettleFactCandidate { content: string; tags?: string; action: "new" | "update" | "conflict"; supersedes?: string }
+export interface SettleResult { facts: SettleFactCandidate[]; outcome: string }
+
+const SETTLE_SYSTEM = `你是任务沉淀器: 任务刚完成, 从任务元数据提炼可长期记住的事实/偏好/决策, 并用一句话概括任务结果。
+规则: 仅沉淀对后续会话有用的信息(环境/口径/决策/偏好), 不沉淀一次性过程细节; 与已有 facts 重复则不要; 新信息覆盖旧信息用 update(带 supersedes=旧条 id); 与旧信息矛盾且无法从元数据判断对错用 conflict(带 supersedes); 每条 ≤60 字; 无可沉淀输出空数组; outcome ≤40 字。
+输出严格 JSON(无围栏):
+{"facts":[{"content":"…","tags":"env|entity|decision|preference","action":"new|update|conflict","supersedes":"f:…"}],"outcome":"…"}`;
+
+/** 沉淀拨号: 输入任务行+已装载 facts(天然只含元数据, 满足脱敏红线) */
+export async function callSettleTask(input: { taskTitle: string; taskGoal: string | null; taskSteps: string[]; scope: string; activeFacts: Array<{ id: string; content: string }> }): Promise<SettleResult> {
+  const user = `【任务】${input.taskTitle}${input.taskGoal ? `\n目标: ${input.taskGoal}` : ""}\n【步骤】${input.taskSteps.join(" → ") || "(无)"}\n【已有 facts(${input.scope})】\n${input.activeFacts.map((f) => `- ${f.id} ${f.content}`).join("\n") || "(无)"}`;
+  const text = await flashChat(SETTLE_SYSTEM, user, 400);
+  const parsed = extractJsonGeneric<SettleResult>(text);
+  if (!parsed || !Array.isArray(parsed.facts) || typeof parsed.outcome !== "string") throw new Error(`沉淀 JSON 解析失败: ${text.slice(0, 100)}`);
+  return parsed;
+}
+
+// ---------- 周期梳理拨号(§2.7③) ----------
+
+export interface ConsolidateOp { op: "merge" | "supersede" | "expire"; ids: string[]; merged?: string }
+
+const CONSOLIDATE_SYSTEM = `你是记忆梳理器: 对单项目全部 facts 做去重与时效判断。
+规则: merge=多条说同一事(给 merged 合并文本); supersede=后条明确取代前条(ids=[旧,新]); expire=信息已过时无保留价值; 不确定一律不输出; 保持保守, 错误合并代价大于保留冗余。
+输出严格 JSON(无围栏): {"ops":[{"op":"merge","ids":["f:…","f:…"],"merged":"…"}]}, 无操作输出 {"ops":[]}`;
+
+export async function callConsolidate(scope: string, facts: Array<{ id: string; content: string }>): Promise<ConsolidateOp[]> {
+  const user = `【scope】${scope}\n【active facts】\n${facts.map((f) => `- ${f.id} ${f.content}`).join("\n")}`;
+  const text = await flashChat(CONSOLIDATE_SYSTEM, user, 600);
+  const parsed = extractJsonGeneric<{ ops?: ConsolidateOp[] }>(text);
+  if (!parsed || !Array.isArray(parsed.ops)) throw new Error(`梳理 JSON 解析失败: ${text.slice(0, 100)}`);
+  return parsed.ops.filter((o) => o?.op && Array.isArray(o.ids));
+}
+
+// ---------- 拨号公共层 ----------
+
+async function flashChat(system: string, user: string, maxTokens: number, modelId: string = MODEL_REF.id): Promise<string> {
+  const store = readJson(join(homedir(), ".pi", "agent", "models-store.json"));
+  const models = (store?.[MODEL_REF.provider] as { models?: { id: string; baseUrl?: string }[] } | undefined)?.models;
+  const def = models?.find((m) => m.id === modelId);
+  if (!def?.baseUrl) throw new Error(`models-store.json 缺 ${modelId} 定义`);
+  const auth = readJson(join(homedir(), ".pi", "agent", "auth.json"));
+  const key = (auth?.[MODEL_REF.provider] as { key?: string } | undefined)?.key;
+  if (!key) throw new Error("auth.json 缺 key");
+  const resp = await fetch(`${def.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      model: modelId,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.1,
+      thinking: { type: "disabled" },
+    }),
+    signal: AbortSignal.timeout(25_000),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const json = await resp.json() as { choices?: { message?: { content?: string; reasoning_content?: string } }[] };
+  const text = json?.choices?.[0]?.message?.content?.trim() || json?.choices?.[0]?.message?.reasoning_content?.trim();
+  if (!text) throw new Error("响应为空");
+  return text;
+}
+
+/** halt 双模型复核(M6 优化): glm-5.3 确认才插话; 复核通道失败返回 true(漏报代价>误报) */
+export async function verifyHalt(text: string, actions: string[]): Promise<boolean> {
+  try {
+    const reply = await flashChat(
+      `你是高危操作复核员。轻量审查模型基于行为元数据判定如下 halt(不可逆错误正在发生):\n"${text}"\n请独立判断该判定是否证据坐实。只输出 yes 或 no; 证据不足或不确定输出 no(误报插话有打扰代价)。`,
+      `【行为序列(元数据)】\n${actions.join("\n") || "(无)"}`, 200, "glm-5.3");
+    return reply.trim().toLowerCase().startsWith("yes");
+  } catch {
+    return true; // 复核通道失败: 保守保留插话
+  }
+}
+
+function extractJsonGeneric<T>(text: string): T | null {
+  const attempts = [text, text.replace(/```(?:json)?|```/g, "")];
+  const m = text.match(/\{[\s\S]*\}/);
+  if (m) attempts.push(m[0]);
+  for (const s of attempts) {
+    try { return JSON.parse(s.trim()) as T; } catch { /* 下一尝试 */ }
+  }
+  return null;
+}
