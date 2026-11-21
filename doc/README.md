@@ -4,6 +4,12 @@
 
 ## 2026-11-21(下午)
 
+### 项目重写: 真源入库+结构重构(T112, git fbd9c3f)
+- 项目目录成为源码真源(symlink 安装到 ~/.pi/agent/extensions/), 首次 git 提交(20 文件 3245 行)
+- index.ts 拆 detector.ts+commands.ts; DESIGN 验证流水迁 doc/verification.md; probe/ 归拢; 新建 AGENTS.md
+- 工具面补齐: diary 手写(工具+命令) + memorize-lesson 教训手写(T111)
+- 实战: 重启后六检测面全弹(guard 硬拦/detector 软注入×4/advisor 语义×3/hit 计数/drafts 克制)
+
 ### 审查修复+旧会话实战验证(T109)
 - 全库审查 9 finding 修 7: 组裁决(supersedes_of 列)/攒轮 hits/拨号公共层复用/settle 事务/test.mjs 20 断言固化
 - 关键词入 detector + bash exit code 入元数据 + 攒轮重拨 + halt 双模型复核(四项审查增强)
