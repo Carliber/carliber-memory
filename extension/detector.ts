@@ -3,7 +3,7 @@
  * 状态每会话一份, 由 index.ts 事件驱动喂入(noteToolStart/setLastPrompt/resetDetector)
  */
 import { existsSync } from "node:fs";
-import type { Lesson, Detector } from "./db.ts";
+import { type Lesson, type Detector, listActiveLessons } from "./db.ts";
 import * as TL from "./task.ts";
 
 // ---------- 会话状态(每会话独立实例) ----------
@@ -37,7 +37,7 @@ export function noteToolStart(toolName: string, args: unknown): void {
   }
   if (toolName === "task") sawTaskCall = true;
   else if (/^(bash|edit|write)$/.test(toolName)) actionStreak++;
-  for (const l of TL.listActiveLessons(TL.projectSlug)) {
+  for (const l of listActiveLessons(TL.projectSlug)) {
     if (matchLesson(l, toolName, args, false)) turnHits.add(l.id);
   }
 }

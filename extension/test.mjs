@@ -8,6 +8,7 @@ import {
   getFactsDb, getLessonsDb, insertLessonDraft, getLesson, archiveFact, writeDiary, buildDetectorJson,
 } from "./db.ts";
 import { applyAdvisorResult, sanitizeNotes } from "./advisor.ts";
+import { noteToolStart, resetDetector, turnHits } from "./detector.ts";
 
 let failed = 0;
 const ok = (cond, name) => {
@@ -103,6 +104,12 @@ ok(dRow?.task_id === null && dRow?.title === "手写流水测试" && dRow?.outco
 // ---- buildDetectorJson(公共构造, memorize-lesson 同路径) ----
 ok(JSON.parse(buildDetectorJson(["rm -rf", "x"]) ?? "{}").pattern === "rm -rf", "buildDetectorJson: 短词过滤+转义");
 ok(buildDetectorJson("not-array") === null, "buildDetectorJson: 非数组 → null");
+
+// ---- detector 链路(注: 用真实教训库的 sed 教训, 只读不改) ----
+resetDetector();
+noteToolStart("bash", { command: "sed -i 's/a/b/' /tmp/x" });
+ok(turnHits.has("l:sed-perl-file-edit"), "noteToolStart: sed -i 命令→turnHits 命中(detector 链路)");
+resetDetector();
 
 // ---- 清理(全部测试 scope 数据) ----
 getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run(SC);

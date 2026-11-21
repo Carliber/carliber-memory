@@ -14,8 +14,9 @@ Agent 认知存储 pi 扩展: 教训/事实/日记/任务台账三库 + 读写�
 
 1. 改 `extension/` 下源码(真源, 不改 symlink 目标侧)
 2. `node extension/test.mjs` 全绿
-3. 重启 pi(或 /reload)冒烟; TUI 命令抽查 `/memory stats`
-4. git commit(本仓库即版本控制)
+3. **冒烟必须含至少一次真实工具调用**(如 `pi -p "用 bash 执行: echo hi"`), 输出不截断、逐行看 error——纯问答轮只验证 import 层; pi 会吞 handler 异常照常执行工具, 工具成功≠handler 无错
+4. 重启 pi(或 /reload)后 TUI 抽查 `/memory stats`
+5. git commit(本仓库即版本控制)
 
 ## 关键纪律
 
