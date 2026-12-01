@@ -2,6 +2,16 @@
 
 > Agent 认知存储 pi 扩展: 教训/事实/任务三库 + 读写管线。设计文档=[DESIGN.md](../DESIGN.md)
 
+## 2026-12-01(下午)
+
+### M10 ZCode 插件移植 + 通用 MCP 层: 三宿主一份数据
+- 需求: 用户拍板"让它适配所有智能体"——本机在用宿主即 pi/DSH/ZCode 三家; ZCode 内置记忆(memoryEnabled)与三库职能重叠, 适配后由三库接管(抽查通过后关内置记忆)
+- 改动: 新增 `zcode-plugin/`(hooks: lib+session-start/prompt/pre-tool/post-tool/stop · mcp-server.mjs 裸 JSON-RPC 7 工具 · commands 3 薄命令 · .zcode-plugin 清单)+ 仓库根 marketplace.json; 内核 detector.ts 纯增量 +snapshotDetector/restoreDetector(ZCode hook 逐事件起进程, detector 状态须跨进程持久化——计划外小改, 无既有行为变更)
+- 形态差异: hook 无常驻内存 → 会话状态落 `STATE_DIR/zcode/<session_id>.json`; 注入通道=Stop 攒 pendingQueue, 下次 UserPromptSubmit additionalContext flush; 工具唯一通道 MCP; 结账无 SessionEnd, 走跨宿主 settleStaleSessions
+- 顺手修: test.mjs reminderStats 环境性 flake(M9 记录的"74/75"同因: 全局统计+真实库当日流水)改基线相对断言
+- 验证: test.mjs 82/82; probe/zcode-smoke.mjs 24/24(hook 真子进程伪造 stdin + MCP 真协议 initialize/tools/list/tools/call + advisor 真实拨号 ok=1); dsh-smoke 11/11 复跑无回归; 明细 doc/verification.md §M10
+- 未验(需用户 UI 配合): 市场安装后真实会话抽查(mcp 工具出现/装载段/命令) → 通过后关闭 ZCode 内置记忆(memoryEnabled=false)
+
 ## 2026-12-01
 
 ### M9 DSH 插件移植: pi 扩展双宿主化(T150)

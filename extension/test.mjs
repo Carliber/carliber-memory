@@ -10,7 +10,7 @@ import {
   logReminder, listReminders, feedbackRecent, reminderStats,
 } from "./db.ts";
 import { applyAdvisorResult, dropDuplicateHits, sanitizeNotes } from "./advisor.ts";
-import { noteToolStart, resetDetector, turnHits, hitTriggers, taskLedgerNagDue, isAnalysisPrompt } from "./detector.ts";
+import { noteToolStart, resetDetector, turnHits, hitTriggers, taskLedgerNagDue, isAnalysisPrompt, snapshotDetector, restoreDetector, matchDetail, setLastPrompt } from "./detector.ts";
 import { openLedger, executeTaskAction, getTasksDb, getTask, normalizeProjects, taskLedgerSection, fmtTasks, refreshWidget, sessionHasTask, sessionTaskContext } from "./task.ts";
 
 let failed = 0;
@@ -252,13 +252,40 @@ ok(/排队 2/.test(secStale) && /另 1 条排队超过 7 天/.test(secStale) && 
 cleanTasks();
 
 // ---- 2026-11-30: 注入与拨号日志 ----
+// reminderStats 是全局统计(不分 scope), 真实库当日可能有流水 — 记基线做相对断言
+const pre = reminderStats(1);
+const preTotal = Number(pre.total ?? 0);
+const preAdvisor = Number(pre.bySource?.advisor ?? 0);
+const noiseRatePair = /^(\d+)\/(\d+)/.exec(String(pre.noiseRate));
+const preNoise = Number(noiseRatePair?.[1] ?? 0);
+const preMarked = Number(noiseRatePair?.[2] ?? 0);
 const r1 = logReminder({ session: SC, project: SC, level: "L3", source: "rule", kind: "lesson", lessonId: "l:sed-perl-file-edit", trigger: "seg=即时 edit «x» 未读" });
 logReminder({ session: SC, project: SC, level: "L2", source: "advisor", kind: "drift", text: "探针" });
 const lr = listReminders(SC, 10);
 ok(lr.length === 2 && lr[0].id === r1 + 1 && lr[0].level === "L2", "reminder_log: 注入流水落库, 按会话取最近, 新的在前");
 ok(feedbackRecent(SC, "noise", 1) === 1 && listReminders(SC, 10)[0].feedback === "noise", "feedback: 标注本会话最近 1 条为噪音");
 const rst = reminderStats(1);
-ok(rst.total === 2 && rst.bySource.advisor === 1 && rst.noiseRate === "1/1" && rst.topLessons[0].lesson === "l:sed-perl-file-edit", "reminderStats: 注入数/来源/噪音率/按教训汇总");
+ok(rst.total === preTotal + 2 && rst.bySource.advisor === preAdvisor + 1 && String(rst.noiseRate).startsWith(`${preNoise + 1}/${preMarked + 1}`) && rst.topLessons.some((x) => x.lesson === "l:sed-perl-file-edit"), "reminderStats: 注入数/来源/噪音率/按教训汇总(相对基线, 容忍真实库当日流水)");
+
+// ---- M10: detector 跨进程快照(ZCode 宿主 hook 逐事件起进程, 状态经宿主层持久化) ----
+resetDetector();
+setLastPrompt("这个函数为什么错?");
+noteToolStart("read", { path: "/a.ts" });
+noteToolStart("edit", { path: "/b.ts" });
+turnHits.add("l:snap-x");
+hitTriggers.set("l:snap-x", "探针触发");
+const snap = snapshotDetector();
+resetDetector();
+ok(turnHits.size === 0 && turnHits.has("l:snap-x") === false, "快照: resetDetector 清空 turnHits");
+restoreDetector(snap);
+ok(turnHits.has("l:snap-x") && hitTriggers.get("l:snap-x") === "探针触发", "快照恢复: turnHits/hitTriggers 原样灌回");
+ok(isAnalysisPrompt("这个为什么报错?") === true, "快照恢复: lastPrompt 保留(analysis-then-edit 判据可用)");
+const ebread = { id: "l:snap-t", severity: "high", detector: { name: "edit-before-read" } };
+ok(matchDetail(ebread, "edit", { path: "/c.ts" }, false) !== null, "快照恢复: 未读过的新文件 edit 仍命中 edit-before-read");
+ok(matchDetail(ebread, "edit", { path: "/a.ts" }, false) === null, "快照恢复: 快照前的 read 仍生效, 不误报");
+restoreDetector(null);
+const a2eProbe = { id: "l:snap-a", severity: "medium", detector: { name: "analysis-then-edit" } };
+ok(turnHits.size === 0 && matchDetail(a2eProbe, "edit", { path: "/d.ts" }, false) === null, "快照: restoreDetector(null) = 全新状态(lastPrompt 清空, analysis-then-edit 不命中)");
 
 // ---- 清理(全部测试 scope 数据) ----
 getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run(SC);

@@ -131,3 +131,31 @@ export function matchDetail(l: Lesson, toolName: string, args: unknown, pre: boo
 export function matchLesson(l: Lesson, toolName: string, args: unknown, pre: boolean): boolean {
   return matchDetail(l, toolName, args, pre) !== null;
 }
+
+// ---------- 跨进程快照(M10 ZCode 宿主: hook 逐事件起进程, 状态由宿主层持久化) ----------
+/** 全量状态快照(含 turnHits/hitTriggers; 宿主层存 JSON, 下次 restoreDetector 灌回) */
+export function snapshotDetector(): {
+  readPaths: string[]; writtenPaths: string[]; editStreaks: Array<[string, number]>;
+  actionStreak: number; sawTaskCall: boolean; lastPrompt: string;
+  turnHits: string[]; hitTriggers: Array<[string, string]>;
+} {
+  return {
+    readPaths: [...readPaths], writtenPaths: [...writtenPaths], editStreaks: [...editStreaks],
+    actionStreak, sawTaskCall, lastPrompt,
+    turnHits: [...turnHits], hitTriggers: [...hitTriggers],
+  };
+}
+
+/** 恢复快照(先清后灌; null=全新状态) */
+export function restoreDetector(s: ReturnType<typeof snapshotDetector> | null): void {
+  resetDetector();
+  if (!s) return;
+  for (const p of s.readPaths ?? []) readPaths.add(p);
+  for (const p of s.writtenPaths ?? []) writtenPaths.add(p);
+  for (const [k, v] of s.editStreaks ?? []) editStreaks.set(k, v);
+  actionStreak = s.actionStreak ?? 0;
+  sawTaskCall = s.sawTaskCall ?? false;
+  lastPrompt = s.lastPrompt ?? "";
+  for (const id of s.turnHits ?? []) turnHits.add(id);
+  for (const [k, v] of s.hitTriggers ?? []) hitTriggers.set(k, v);
+}

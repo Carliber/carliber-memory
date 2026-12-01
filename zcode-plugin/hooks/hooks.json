@@ -1,0 +1,66 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/Users/tongxl/personal-project/carliber-memory/zcode-plugin/hooks/session-start.mjs\"",
+            "timeoutMs": 15000,
+            "onError": "allow"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/Users/tongxl/personal-project/carliber-memory/zcode-plugin/hooks/prompt.mjs\"",
+            "timeoutMs": 10000,
+            "onError": "allow"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Write|Edit|Grep|Glob|TodoWrite|Agent|Task|ApplyPatch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/Users/tongxl/personal-project/carliber-memory/zcode-plugin/hooks/pre-tool.mjs\"",
+            "timeoutMs": 10000,
+            "onError": "allow"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/Users/tongxl/personal-project/carliber-memory/zcode-plugin/hooks/post-tool.mjs\"",
+            "timeoutMs": 10000,
+            "onError": "allow"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/Users/tongxl/personal-project/carliber-memory/zcode-plugin/hooks/stop.mjs\"",
+            "timeoutMs": 60000,
+            "onError": "allow"
+          }
+        ]
+      }
+    ]
+  }
+}

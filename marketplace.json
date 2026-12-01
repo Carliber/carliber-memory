@@ -1,0 +1,15 @@
+{
+  "name": "dev-carliber-memory",
+  "plugins": [
+    {
+      "name": "carliber-memory",
+      "source": "./zcode-plugin",
+      "version": "1.0.0",
+      "description": "Agent 认知存储三库 + 读写管线(ZCode 宿主层, 与 pi/DSH 共库)",
+      "displayName": "Carliber Memory",
+      "displayName_i18n": { "zh-CN": "认知存储 carliber-memory" },
+      "description_i18n": { "zh-CN": "教训/事实/日记/任务台账三库 + 读写管线; 与 pi/DSH 宿主共用同一份数据 ~/.local/state/carliber-memory/" },
+      "category": "developer-tools"
+    }
+  ]
+}
