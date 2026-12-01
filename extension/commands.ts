@@ -6,9 +6,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   listActiveLessons, listLessonsByStatus, getLesson, setLessonStatus, bumpLessonCounter,
   factsForLoad, searchFacts, searchLessons, resolveConflict, listConflicts, applyConsolidation,
-  diarySince, stats, getFactsDb, now, writeFailureLog, insertLessonDraft, writeDiary,
+  diarySince, stats, getFactsDb, now, writeFailureLog, insertLessonDraft, writeDiary, listReminders, feedbackRecent,
 } from "./db.ts";
 import { callConsolidate } from "./advisor.ts";
+import { sessionKey } from "./task.ts";
 
 interface Ctx { hasUI: boolean; ui: { notify: (msg: string, level?: string) => void } }
 
@@ -42,7 +43,7 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
 
   // ---- /memory 命令族 ----
   pi.registerCommand("memory", {
-    description: "carliber-memory: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|stats",
+    description: "carliber-memory: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|log|noise|useful|stats",
     handler: async (argsStr, ctx) => {
       const c = ctx as unknown as Ctx;
       const notify = (msg: string) => { if (c.hasUI) c.ui.notify(msg, "info"); };
@@ -133,9 +134,27 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
           }
           break;
         }
+        case "log": {
+          // 注入流水(2026-11-30): 本会话最近 N 条(默认 10); "/memory log 30 all" 看全部会话
+          const n = Number(rest[0]) || 10;
+          const rows = listReminders(/all/.test(arg) ? null : sessionKey, Math.min(n, 200));
+          notify(rows.length
+            ? rows.map((r) => `#${r.id} ${r.ts.slice(5, 16)} ${r.level} ${r.source}/${r.kind} ${r.lesson_id ?? ""} ${r.trigger_txt ?? ""}${r.text ? ` «${r.text.slice(0, 50)}»` : ""}${r.feedback ? ` [${r.feedback}]` : ""}`).join("\n")
+            : "(无注入记录)");
+          break;
+        }
+        case "noise":
+        case "useful": {
+          // 误报率的人工口径: 标注本会话最近 N 条注入(默认 1), /memory stats 汇总噪音率
+          const n = Number(rest[0]) || 1;
+          if (sessionKey === null) { notify("ephemeral 会话无会话标识, 不能标注(本会话的注入 session 为空)"); break; }
+          const c = feedbackRecent(sessionKey, cmd, n);
+          notify(c ? `已标注本会话最近 ${c} 条为 ${cmd}` : "本会话无可标注的注入记录");
+          break;
+        }
         case "stats":
         default: {
-          if (cmd && cmd !== "stats") { notify("用法: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|stats"); break; }
+          if (cmd && cmd !== "stats") { notify("用法: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|log [N] [all]|noise [N]|useful [N]|stats"); break; }
           notify(JSON.stringify(stats(), null, 2));
           break;
         }

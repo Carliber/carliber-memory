@@ -78,6 +78,7 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 ```
 
 **tasks.db**(M5): task 三层关系(projects/tasks/steps)与 settle 账务字段原表结构平移。
+**M7 任务模型(2026-11-25)**: 任务属于项目、不随会话绑定; `status` = `active`(进行中, 每项目 ≤1) / `queued`(排队, 按创建序) / `done` / `cancelled`, 表结构不变。新任务 `add` 时分诊: `when=now` → 成为进行中并由创建会话接手, 原进行中带进度回排队; `when=later` → 排队。会话须 `continue` 接手才能 `step`; 排队任务仅在项目无进行中时可接手启动。开账时 `normalizeProjects()` 把遗留的多条进行中归位(每项目最近更新的留, 其余转排队, 幂等)。
 **M5 前**: 真源在 carliber-task 的库, 读管线生命周期段**直读原库实时投影**(不物化、无同步), 教训/知识两库均不存 task 行。
 
 ## 2. 读管线(每次注入必经)
@@ -88,14 +89,16 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
   ├ 1.检索  规则段: lesson.detector 命中(tool_call 前, 确定性, 拦截级) —— lessons.db
   │         项目记忆段: 开场拼段 = 当前项目 facts 装载 + 本项目近 3 天 diary —— facts.db
   │                   (每轮动态推送 = M6 激进项, 默认不开)
-  │         生命周期段: task 活跃清单, scope 命中过滤 —— 直读 task 真源
+  │         生命周期段: 项目进行中 1 条 + 排队清单(未接手会话只见一行摘要, 接手后才见清单), scope 命中过滤 —— 直读 task 真源
   │
   ├ 2.仲裁  优先级: L6硬闸 > L5制止 > L4纠偏 > L3苗头 > L2提示 > L1召回 > 任务段
   │         预算: L6∞ | L4/L5不限次(同事项冷却) | L3≤2 | L2≤3 | L1≤5 | 每轮总注入≤2段(nextTurn 部分)
+  │         规则段节奏(M8): 每个 run ≤2 段 — 首段在命中的工具轮后即时注入(下一工具轮前生效), 其余攒到 run 末合并一段; 超预算的留待下次命中, 不丢也不连发
+  │         去重: 会话内已注入 id 集合(压缩后清空重注); 两路去重(M8) — advisor 不对规则段已提醒(本轮 detector 命中/会话已注入)的教训重复 lesson-hit
   │         去重: 会话内已注入 id 集合(压缩后清空重注)
   │
   └ 3.注入  nextTurn(默认, L1-L3) / steer(仅 L4/L5, 不限次, M6 才启用)
-            开场: 系统性拼段(项目记忆[facts+diary] + 任务台账 + 全局教训索引)
+            开场: 系统性拼段(项目记忆[facts+diary] + 任务台账 + 教训索引[仅高危+本项目; 一般教训命中时才注入全文])
 ```
 
 ## 2.5 提醒分级(L0–L6): 检测能力决定干预上限
@@ -158,6 +161,19 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 - 每次梳理后 dump jsonl 快照到 backups/(保留最近 5 份)
 - 结果摘要 nextTurn 通知("梳理完成: 合并3 过期2")
 
+## 2.8 注入与拨号日志(M8, 2026-11-30: 多余提醒的事后统计口径)
+
+lessons.db 两张流水表, 每条注入/每次拨号各落一行(纯本地, 零拨号):
+
+| 表 | 字段 | 写入点 |
+|---|---|---|
+| reminder_log | ts · session · project · level(L2–L6) · source(rule/advisor) · kind(lesson/drift/correct/halt/block) · lesson_id · trigger_txt(工具名+命中片段/路径尾, 脱敏) · text(advisor note) · feedback(null/noise/useful) | 规则段即时/回合末段逐条、硬闸 block、advisor L2–L5 逐条 |
+| call_log | ts · kind(advisor/settle/consolidate/verifyHalt) · ok · ms · detail(脱敏元数据) · error | advisor.ts loggedCall 包装全部拨号 |
+
+- `/memory log [N] [all]`: 本会话最近 N 条注入(默认 10); `/memory noise|useful [N]`: 标注本会话最近 N 条(误报率的唯一人工口径, ephemeral 会话不能标注)
+- `/memory stats` → `reminders`: 近 7 天总量/按级别/按来源/按教训(含噪音标注)/噪音率/各类拨号成功率与均耗时
+- 规则段三个内置检测面(M8 收窄): consecutive-edit 按文件计数; edit-before-read 本会话写过的文件视同已读; analysis-then-edit 仅问句或分析类且无行动指令, 扩展自身注入文本(标头 `[审查打断/苗头警示/教训提示/记忆召回`)不当作用户 prompt
+
 ## 3. 写管线(审查者住在这里)
 
 **每轮教训拨号**(turn_end, 单次 flash, 职责=教训侧; 纯问答轮跳过, 判据=本轮无 write/edit/bash/task, 例外 retain//memory 必跑; 同事件内先跑读管线检索, 结果复用):
@@ -165,10 +181,10 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 ```
 输入:  本轮行为摘要(工具序列+目标路径+bash 首行)
        + 读管线已检出的相关教训(上下文复用)
-       + 活跃任务清单
+       + 本会话接手的任务清单 + 项目排队任务数(M8: 排队/他人任务不属于本轮范围, 不据此判漂移; 原把排队任务当活跃任务喂入致误报)
        **脱敏红线: 审查输入永不含文件内容/代码段/凭据**——只给元数据
 输出:  { notes: [{severity, kind: lesson-hit|drift, text, lessonId?}],
-         drafts: [{title, advice, severity?, keywords?}],  // 教训起草→pending 审批; keywords→argsRegex detector(转义 alternation, 规则段本地命中), 缺省=语义层教训
+         drafts: [{title, advice, severity?, keywords?}],  // 教训起草→pending 审批; keywords→argsRegex detector(转义 alternation, 规则段本地命中), 缺省=语义层教训; M8 起草查重: 同触发词或标题二元组 Jaccard≥0.6 视为已有, 跳过不堆待审队列
          counters: [{id, field, delta}] }
 落库:  counters 自动应用; drafts → pending(教训必审批); notes → 读管线仲裁后注入
 ```
@@ -184,7 +200,7 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 | 源 | 归宿 | 消失的东西 |
 |---|---|---|
 | lesson-inject | lessons.db + 读管线规则段 | 独立扩展、独立注入逻辑 |
-| carliber-task | 原表真源(直读投影, M5 迁 tasks.db) | 独立扩展; 工具/settle/`<task-ledger>` 标签原样 |
+| carliber-task | 原表真源(直读投影, M5 迁 tasks.db) | 独立扩展; 工具/settle 平移入 task.ts, `<task-ledger>` 标签保留; 任务模型 M7 重构(不再原样) |
 | Mnemopi | facts.db + 任务装载 + scope | 25 表学术架构、FTS/embedding、bank 哈希分库 |
 | omp advisor | 写管线 + steer 注入 | 独立 runtime、多 advisor 配置、backlog |
 | memo.jsonl(carliber-context) | facts.db.episode 只读引用 | 无(零改动对方) |
@@ -199,13 +215,13 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 ## 6. 命令与工具
 
 工具:
-- `task` — M5 前由 carliber-task 扩展注册(本扩展不注册, 避免同名冲突), M5 接管
+- `task` — M5 前由 carliber-task 扩展注册(本扩展不注册, 避免同名冲突), M5 接管; M7 动作: add(title,goal,steps,when) 分诊 / continue(id) 接手 / step(id,n) 仅限本会话接手的进行中任务 / update / done / cancel(id) 作废留档 / list
 - `retain` / `recall` / `forget` — facts.db 直写/查/删(fact 免审, retain 本地子串去重)
 - `resolve` — conflict 裁决
 
 命令:
 - 教训侧: `/lesson list|fail|on|off`(兼容) + `/memory lessons [--pending|--sev]`
-- 知识侧: `/memory facts [--expired]` `/memory diary [--since <N>d]` `/memory search <kw>`(双库) `/memory approve|reject <id>`(教训审批门, pending→active, 资格仅看 severity) `/memory consolidate`(手动触发③) `/memory resolve` `/memory stats`(双库口径: 条目/召回/注入/拨号成功率)
+- 知识侧: `/memory facts [--expired]` `/memory diary [--since <N>d]` `/memory search <kw>`(双库) `/memory approve|reject <id>`(教训审批门, pending→active, 资格仅看 severity) `/memory consolidate`(手动触发③) `/memory resolve` `/memory stats`(双库口径: 条目/召回/注入/拨号成功率) `/memory log [N] [all]` `/memory noise|useful [N]`(§2.8)
 
 ## 7. 里程碑(每步独立可验证可回退)
 
@@ -215,6 +231,8 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 4. **M4 lesson 归一**: lesson-inject 退役(导入与 failure 回填已完成, 原文件保留) ✓(2026-11-21; M2 时提前退役留档 legacy/, /lesson 兼容命令已由 carliber-memory 接管)
 5. **M5 task 归一**: carliber-task 退役, 三表原样搬入 tasks.db(行数对账), 读路径不变 ✓(2026-11-21, 对账 22/219/106/108; task.ts 平移并入, 原库 ledger.db 保留可回退; diary 改归档点进程内直写)
 6. **M6 激进项逐个开**: steer L4/L5 ✓(2026-11-21 最小款: advisor 输出 kind=correct|halt, 分流 steer 注入, halt 加 triggerTurn; 每轮动态推送与 episode 联动默认不开) / 教训自演化起草 ✓(M3 已随写管线落地) / 每轮动态推送(含装载段升 L2) —未开 / episode 联动 —未开
+7. **M7 任务模型重构**: 单一进行中 + 排队分诊(when=now|later) + 显式接手(未接手不能划步) + cancel; 提醒器 no-task-ledger 不再因项目有任务而静默, 改看本会话是否接手; 存量归位 11 条 active → 5 进行中 + 6 排队 ✓(2026-11-25, test.mjs 53 断言全绿 + headless 真会话冒烟 + 补验(同会话重开恢复接手/新会话不继承、TUI 实测、carliber-context e2e), 明细见 doc/verification.md §M7)
+8. **M8 多余提醒治理**: 规则段三检测面收窄 + advisor 任务口径改本会话接手任务 + 两路去重 + 规则段每 run ≤2 段 + 索引只装载高危/本项目 + 起草查重 + 注入与拨号日志(reminder_log/call_log, /memory log|noise|useful, stats 扩展) + 排队超 7 天只计数 ✓(2026-11-30, 起因=一个会话 5 条注入 3 条多余; test.mjs 75 断言 + headless 真会话冒烟, 明细见 doc/verification.md §M8)
 
 ## 8. 默认决策集(单项否决制: 不点名否决即生效)
 
@@ -226,6 +244,7 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 | 4 | 纯问答轮跳写管线 | **跳过**, 判据=无 write/edit/bash/task; 例外 retain//memory 必跑 | 不跳=平庸轮全审, note 噪声淹没真发现 |
 | 5 | 拨号模型 glm-5.3-flash | **是**, 两种拨号(每轮教训/任务末沉淀)同模型; 不爽 config 一行换 | 换模型=引入第二协议验证成本 |
 | 6 | 日记归 facts.db 不入项目目录 | **是**(diary=自动流水喂会话衔接; 项目日志=人工功能文档, 互不替代) | 双写两处=同步负担 |
+| 7 | M7 会话↔任务关系(用户拍板) | **显式接手**: 会话默认不挂任务, continue 后才能划步; 同一会话重开恢复自己接手过的 | 无接手守卫 = 任何会话可划任何进行中任务, 项目任务等于绑定全部会话 |
 
 > 验证流水(实测结论/坑/对账)已迁至 [doc/verification.md](doc/verification.md); 本文件只留现行设计。
 

@@ -4,7 +4,7 @@
  *
  * 1. 读会话 jsonl 尾部消息(user/assistant 文本)
  * 2. 拨 glm-5.3-flash(凭据取自 ~/.pi/agent/{models-store,auth}.json, openai-completions)
- * 3. 一句话 summary + ended_at 写回 ledger.db
+ * 3. 一句话 summary + ended_at 写回 tasks.db
  * 失败兜底: ended_at=now, summary="(结账失败)" — 不抛出, 静默退出
  */
 import { DatabaseSync } from "node:sqlite";

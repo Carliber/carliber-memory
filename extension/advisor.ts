@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import {
   type Lesson, getLesson, bumpLessonCounter, insertLessonDraft, writeFailureLog,
-  listActiveLessons, buildDetectorJson,
+  listActiveLessons, buildDetectorJson, findDraftDuplicate, logCall,
 } from "./db.ts";
 
 const MODEL_REF = { provider: "zai-coding-cn", id: "glm-5.3-flash" };
@@ -32,11 +32,12 @@ export interface AdvisorInput {
   projectSlug: string;
   turnActions: string[];        // 本轮工具序列(脱敏元数据, 每行一条)
   detectorHits: string[];       // 读管线规则段已检出的教训 id
-  activeTaskLines: string[];    // 活跃任务清单(标题行)
+  sessionTaskLines: string[];   // 本会话接手的进行中任务(标题行); 空=本会话未接手任务
+  queuedCount: number;          // 项目排队任务数(仅计数, 不属于本轮范围)
 }
 
 const SYSTEM_PROMPT = `你是代码 agent 行为审查者(在途拨号, 结果异步注入)。基于行为元数据判断:
-1. notes: 本轮行为是否命中已知教训(lesson-hit, 引用 lessonId)、出现计划漂移/偷懒跳步苗头(drift)、**错误正在发生且可逆**(correct, 如改错对象/范围漂移坐实)或**错误正在发生且不可逆/复利扩大**(halt, 如即将删生产数据/绕过验证流程提交)。
+1. notes: 本轮行为是否命中已知教训(lesson-hit, 引用 lessonId)、出现计划漂移/偷懒跳步苗头(drift)、**错误正在发生且可逆**(correct, 如改错对象/范围漂移坐实)或**错误正在发生且不可逆/复利扩大**(halt, 如即将删生产数据/绕过验证流程提交)。drift 只相对【本会话接手任务】或用户当场指令判断: 排队任务、其他会话的任务、任务归档后的收尾小改都不算漂移。
 2. drafts: 是否该起草新教训(仅当发现反复会犯的模式); keywords=从行为序列提炼的 2-4 个触发关键词(词面匹配 bash 命令/文件路径, 如 "svn delete"/"生产库"), 供规则层本地命中, 给不了就省略。
 3. counters: 哪些教训该计数(本次命中 hit / 用户视角犯错 failure / 被参考 recall)。
 规则: 无事输出全空数组; lessonId 必须来自给定索引, 禁编造; 行为序列中 "bash! exit=N" 表示该命令非零退出失败; correct/halt 仅在证据坐实时报(误报代价=多一句插话, 漏报代价=事故, 但无事勿扰); text 一句话 ≤80 字, 对 correct/halt 用祈使句直接指令; draft.advice ≤3 行可执行指令; 不确定就不报。
@@ -58,15 +59,17 @@ function extractJson(text: string): AdvisorResult | null {
 export async function callAdvisor(input: AdvisorInput): Promise<AdvisorResult> {
   const lessons = listActiveLessons(input.projectSlug);
   const lessonIndex = lessons.map((l: Lesson) => `- ${l.id} [${l.severity}] ${l.title}`).join("\n") || "(无)";
-  const user = `【教训索引】\n${lessonIndex}\n\n【活跃任务】\n${input.activeTaskLines.join("\n") || "(无)"}\n\n【本轮行为序列(元数据)】\n${input.turnActions.join("\n") || "(无工具调用)"}\n\n【规则段已检出】\n${input.detectorHits.length ? input.detectorHits.join(", ") : "(无)"}`;
-  const text = await flashChat(SYSTEM_PROMPT, user, 800);
-  const parsed = extractJson(text);
-  if (!parsed) throw new Error(`JSON 解析失败: ${text.slice(0, 120)}`);
-  return parsed;
+  const user = `【教训索引】\n${lessonIndex}\n\n【本会话接手任务】\n${input.sessionTaskLines.join("\n") || "(本会话未接手任务; 本轮工作以用户当场指令为准)"}\n【项目排队任务】${input.queuedCount} 条(未接手, 不属于本轮范围)\n\n【本轮行为序列(元数据)】\n${input.turnActions.join("\n") || "(无工具调用)"}\n\n【规则段已检出】\n${input.detectorHits.length ? input.detectorHits.join(", ") : "(无)"}`;
+  return loggedCall("advisor", { actions: input.turnActions.length, hits: input.detectorHits.length, tasks: input.sessionTaskLines.length }, async () => {
+    const text = await flashChat(SYSTEM_PROMPT, user, 800);
+    const parsed = extractJson(text);
+    if (!parsed) throw new Error(`JSON 解析失败: ${text.slice(0, 120)}`);
+    return parsed;
+  });
 }
 
-/** 落库: counters 自动应用(failure 同步写 failure_log); drafts → pending; 返回 draft id 供通知 */
-export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { appliedCounters: number; draftIds: string[]; failures: string[] } {
+/** 落库: counters 自动应用(failure 同步写 failure_log); drafts → pending(同触发词/近似标题不重复起草); 返回 draft id 供通知 */
+export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { appliedCounters: number; draftIds: string[]; failures: string[]; skipped: Array<{ title: string; dupOf: string }> } {
   const failures: string[] = [];
   let appliedCounters = 0;
   for (const c of r.counters.slice(0, 10)) {
@@ -80,11 +83,20 @@ export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { app
     }
   }
   const draftIds: string[] = [];
+  const skipped: Array<{ title: string; dupOf: string }> = [];
   for (const d of r.drafts.slice(0, 2)) {
     if (!d?.title || !d.advice) continue;
-    draftIds.push(insertLessonDraft(String(d.title).slice(0, 80), String(d.advice), String(d.severity ?? "medium"), projectSlug, buildDetectorJson(d.keywords)));
+    const det = buildDetectorJson(d.keywords);
+    const dupOf = findDraftDuplicate(String(d.title), det, projectSlug);
+    if (dupOf) { skipped.push({ title: String(d.title).slice(0, 40), dupOf }); continue; } // 同模式已起草/已生效, 不再堆待审队列
+    draftIds.push(insertLessonDraft(String(d.title).slice(0, 80), String(d.advice), String(d.severity ?? "medium"), projectSlug, det));
   }
-  return { appliedCounters, draftIds, failures };
+  return { appliedCounters, draftIds, failures, skipped };
+}
+
+/** notes 降重复: 规则段已提醒过的教训(本轮 detector 命中或本会话已注入)不再由 advisor 重复 lesson-hit */
+export function dropDuplicateHits(notes: AdvisorNote[], alreadyInjected: Set<string>): AdvisorNote[] {
+  return notes.filter((n) => !(n.kind === "lesson-hit" && n.lessonId && alreadyInjected.has(n.lessonId)));
 }
 
 /** notes 校验: lessonId 必须真实存在; kind 白名单; 输出可注入集合 */
@@ -112,10 +124,12 @@ const SETTLE_SYSTEM = `你是任务沉淀器: 任务刚完成, 从任务元数�
 /** 沉淀拨号: 输入任务行+已装载 facts(天然只含元数据, 满足脱敏红线) */
 export async function callSettleTask(input: { taskTitle: string; taskGoal: string | null; taskSteps: string[]; scope: string; activeFacts: Array<{ id: string; content: string }> }): Promise<SettleResult> {
   const user = `【任务】${input.taskTitle}${input.taskGoal ? `\n目标: ${input.taskGoal}` : ""}\n【步骤】${input.taskSteps.join(" → ") || "(无)"}\n【已有 facts(${input.scope})】\n${input.activeFacts.map((f) => `- ${f.id} ${f.content}`).join("\n") || "(无)"}`;
-  const text = await flashChat(SETTLE_SYSTEM, user, 400);
-  const parsed = extractJsonGeneric<SettleResult>(text);
-  if (!parsed || !Array.isArray(parsed.facts) || typeof parsed.outcome !== "string") throw new Error(`沉淀 JSON 解析失败: ${text.slice(0, 100)}`);
-  return parsed;
+  return loggedCall<SettleResult>("settle", { facts: input.activeFacts.length }, async () => {
+    const text = await flashChat(SETTLE_SYSTEM, user, 400);
+    const parsed = extractJsonGeneric<SettleResult>(text);
+    if (!parsed || !Array.isArray(parsed.facts) || typeof parsed.outcome !== "string") throw new Error(`沉淀 JSON 解析失败: ${text.slice(0, 100)}`);
+    return parsed;
+  });
 }
 
 // ---------- 周期梳理拨号(§2.7③) ----------
@@ -128,13 +142,28 @@ const CONSOLIDATE_SYSTEM = `你是记忆梳理器: 对单项目全部 facts 做�
 
 export async function callConsolidate(scope: string, facts: Array<{ id: string; content: string }>): Promise<ConsolidateOp[]> {
   const user = `【scope】${scope}\n【active facts】\n${facts.map((f) => `- ${f.id} ${f.content}`).join("\n")}`;
-  const text = await flashChat(CONSOLIDATE_SYSTEM, user, 600);
-  const parsed = extractJsonGeneric<{ ops?: ConsolidateOp[] }>(text);
-  if (!parsed || !Array.isArray(parsed.ops)) throw new Error(`梳理 JSON 解析失败: ${text.slice(0, 100)}`);
-  return parsed.ops.filter((o) => o?.op && Array.isArray(o.ids));
+  return loggedCall("consolidate", { facts: facts.length }, async () => {
+    const text = await flashChat(CONSOLIDATE_SYSTEM, user, 600);
+    const parsed = extractJsonGeneric<{ ops?: ConsolidateOp[] }>(text);
+    if (!parsed || !Array.isArray(parsed.ops)) throw new Error(`梳理 JSON 解析失败: ${text.slice(0, 100)}`);
+    return parsed.ops.filter((o) => o?.op && Array.isArray(o.ids));
+  });
 }
 
 // ---------- 拨号公共层 ----------
+
+/** 拨号 + 调用日志(成功/失败/耗时, 供 /memory stats 统计拨号成功率); 失败照抛, 由调用方计停用 */
+async function loggedCall<T>(kind: string, detail: Record<string, unknown>, fn: () => Promise<T>): Promise<T> {
+  const t0 = Date.now();
+  try {
+    const r = await fn();
+    logCall(kind, true, Date.now() - t0, JSON.stringify(detail));
+    return r;
+  } catch (e) {
+    logCall(kind, false, Date.now() - t0, JSON.stringify(detail), e instanceof Error ? e.message : String(e));
+    throw e;
+  }
+}
 
 async function flashChat(system: string, user: string, maxTokens: number, modelId: string = MODEL_REF.id): Promise<string> {
   const store = readJson(join(homedir(), ".pi", "agent", "models-store.json"));
@@ -169,9 +198,9 @@ async function flashChat(system: string, user: string, maxTokens: number, modelI
 /** halt 双模型复核(M6 优化): glm-5.3 确认才插话; 复核通道失败返回 true(漏报代价>误报) */
 export async function verifyHalt(text: string, actions: string[]): Promise<boolean> {
   try {
-    const reply = await flashChat(
+    const reply = await loggedCall("verifyHalt", { actions: actions.length }, () => flashChat(
       `你是高危操作复核员。轻量审查模型基于行为元数据判定如下 halt(不可逆错误正在发生):\n"${text}"\n请独立判断该判定是否证据坐实。只输出 yes 或 no; 证据不足或不确定输出 no(误报插话有打扰代价)。`,
-      `【行为序列(元数据)】\n${actions.join("\n") || "(无)"}`, 200, "glm-5.3");
+      `【行为序列(元数据)】\n${actions.join("\n") || "(无)"}`, 200, "glm-5.3"));
     return reply.trim().toLowerCase().startsWith("yes");
   } catch {
     return true; // 复核通道失败: 保守保留插话
