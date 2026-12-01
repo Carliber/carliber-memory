@@ -1,6 +1,6 @@
 # carliber-memory
 
-Agent 认知存储 pi 扩展: 教训/事实/日记/任务台账三库 + 读写管线。设计=[DESIGN.md](DESIGN.md), 验证流水=[doc/verification.md](doc/verification.md)。
+Agent 认知存储 pi 扩展: 教训/事实/日记/任务台账三库 + 读写管线。设计=[DESIGN.md](DESIGN.md), 验证流水=[docs/verification.md](docs/verification.md)。
 
 ## 结构
 
@@ -12,7 +12,7 @@ Agent 认知存储 pi 扩展: 教训/事实/日记/任务台账三库 + 读写�
 - `zcode-plugin/` — **ZCode 宿主层**(ZCode 插件: hooks + MCP, 复用同一套内核与数据); 仓库根 marketplace.json 为市场清单, ZCode UI 添加仓库根路径安装(user 级全局)
   - hooks/(lib + session-start/prompt/pre-tool/post-tool/stop) / mcp-server.mjs(裸 JSON-RPC, 7 工具) / commands/(memory/tasks/lesson 薄命令); hooks/MCP 命令是**仓库绝对路径=活源**(改代码即时生效, 仓库挪位需重装)
 - `probe/` — 探针与实战脚本留档(poc-steer.ts / probe-advisor.mjs / dsh-smoke.mjs / zcode-smoke.mjs)
-- `doc/` — 总账 README.md + verification.md
+- `docs/` — 总账 LEDGER.md + 验证流水 verification.md + 宿主详情 DETAIL.md
 
 ## 改动流程
 

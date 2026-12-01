@@ -2,7 +2,7 @@
  * detector.ts — 规则段教训匹配(纯逻辑+会话状态机, 从 index.ts 拆出可测)
  * 状态每会话一份, 由 index.ts 事件驱动喂入(noteToolStart/setLastPrompt/resetDetector)
  *
- * 2026-11-30 收窄三个内置检测面(本会话实证假阳性, 见 doc/verification.md M8):
+ * 2026-11-30 收窄三个内置检测面(本会话实证假阳性, 见 docs/verification.md M8):
  *   consecutive-edit  按文件计数(原跨文件累计, 三个文件各改一次也算"连续 3 次")
  *   edit-before-read  本会话 edit/write 过的文件视同已读(原把自己刚写的临时脚本当"未读")
  *   analysis-then-edit 仅问句或分析类任务且无行动指令(原"检查一下并修复"也命中); 注入文本不算用户 prompt

@@ -232,8 +232,8 @@ lessons.db 两张流水表, 每条注入/每次拨号各落一行(纯本地, 零
 4. **M4 lesson 归一**: lesson-inject 退役(导入与 failure 回填已完成, 原文件保留) ✓(2026-11-21; M2 时提前退役留档 legacy/, /lesson 兼容命令已由 carliber-memory 接管)
 5. **M5 task 归一**: carliber-task 退役, 三表原样搬入 tasks.db(行数对账), 读路径不变 ✓(2026-11-21, 对账 22/219/106/108; task.ts 平移并入, 原库 ledger.db 保留可回退; diary 改归档点进程内直写)
 6. **M6 激进项逐个开**: steer L4/L5 ✓(2026-11-21 最小款: advisor 输出 kind=correct|halt, 分流 steer 注入, halt 加 triggerTurn; 每轮动态推送与 episode 联动默认不开) / 教训自演化起草 ✓(M3 已随写管线落地) / 每轮动态推送(含装载段升 L2) —未开 / episode 联动 —未开
-7. **M7 任务模型重构**: 单一进行中 + 排队分诊(when=now|later) + 显式接手(未接手不能划步) + cancel; 提醒器 no-task-ledger 不再因项目有任务而静默, 改看本会话是否接手; 存量归位 11 条 active → 5 进行中 + 6 排队 ✓(2026-11-25, test.mjs 53 断言全绿 + headless 真会话冒烟 + 补验(同会话重开恢复接手/新会话不继承、TUI 实测、carliber-context e2e), 明细见 doc/verification.md §M7)
-8. **M8 多余提醒治理**: 规则段三检测面收窄 + advisor 任务口径改本会话接手任务 + 两路去重 + 规则段每 run ≤2 段 + 索引只装载高危/本项目 + 起草查重 + 注入与拨号日志(reminder_log/call_log, /memory log|noise|useful, stats 扩展) + 排队超 7 天只计数 ✓(2026-11-30, 起因=一个会话 5 条注入 3 条多余; test.mjs 75 断言 + headless 真会话冒烟, 明细见 doc/verification.md §M8)
+7. **M7 任务模型重构**: 单一进行中 + 排队分诊(when=now|later) + 显式接手(未接手不能划步) + cancel; 提醒器 no-task-ledger 不再因项目有任务而静默, 改看本会话是否接手; 存量归位 11 条 active → 5 进行中 + 6 排队 ✓(2026-11-25, test.mjs 53 断言全绿 + headless 真会话冒烟 + 补验(同会话重开恢复接手/新会话不继承、TUI 实测、carliber-context e2e), 明细见 docs/verification.md §M7)
+8. **M8 多余提醒治理**: 规则段三检测面收窄 + advisor 任务口径改本会话接手任务 + 两路去重 + 规则段每 run ≤2 段 + 索引只装载高危/本项目 + 起草查重 + 注入与拨号日志(reminder_log/call_log, /memory log|noise|useful, stats 扩展) + 排队超 7 天只计数 ✓(2026-11-30, 起因=一个会话 5 条注入 3 条多余; test.mjs 75 断言 + headless 真会话冒烟, 明细见 docs/verification.md §M8)
 
 ## 8. 默认决策集(单项否决制: 不点名否决即生效)
 
@@ -247,7 +247,7 @@ lessons.db 两张流水表, 每条注入/每次拨号各落一行(纯本地, 零
 | 6 | 日记归 facts.db 不入项目目录 | **是**(diary=自动流水喂会话衔接; 项目日志=人工功能文档, 互不替代) | 双写两处=同步负担 |
 | 7 | M7 会话↔任务关系(用户拍板) | **显式接手**: 会话默认不挂任务, continue 后才能划步; 同一会话重开恢复自己接手过的 | 无接手守卫 = 任何会话可划任何进行中任务, 项目任务等于绑定全部会话 |
 
-> 验证流水(实测结论/坑/对账)已迁至 [doc/verification.md](doc/verification.md); 本文件只留现行设计。
+> 验证流水(实测结论/坑/对账)已迁至 [docs/verification.md](docs/verification.md); 本文件只留现行设计。
 
 
 

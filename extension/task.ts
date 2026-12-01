@@ -1,7 +1,7 @@
 /**
  * task.ts — 任务台账(M5 自 carliber-task 平移并入; 2026-11-25 模型重构: 单一进行中 + 排队分诊 + 显式接手)
  * 三表真源 = ~/.local/state/carliber-memory/tasks.db(2026-11-21 从 ledger.db 平移对账 22/219/106/108)
- * 原扩展留档 legacy/carliber-task/, 原库 ledger.db 保留未动(可回退)
+ * 原扩展已删(legacy/carliber-task/, git 历史可查), 原库 ledger.db 保留未动(可回退)
  * 模型: 任务属于项目, 不随会话绑定(会话↔任务 = 接手流水, 多对多); 每项目进行中(status=active)≤1, 其余排队(queued)
  *       新任务 add 时分诊: when=now → 成为进行中并由本会话接手, 原进行中带进度回排队; when=later → 排队
  *       会话须 continue 接手才能 step; 排队任务仅在项目无进行中时可接手启动
