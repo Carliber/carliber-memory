@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Carliber 记忆",
+    "description": "Agent 认知存储: 教训/事实/日记/任务台账三库 + 读写管线, 每轮在场防错、任务粒度沉淀知识; 与 pi 扩展共用同一份数据。",
+    "detail": "docs/DETAIL.md"
+  }
+}

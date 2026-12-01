@@ -1,0 +1,19 @@
+{
+  "name": "@local/carliber-memory",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent 认知存储(教训/事实/日记/任务台账三库 + 读写管线)— DeepSeek Harness 插件, 与 pi 扩展共用同一份数据",
+  "exports": {
+    ".": "./dsh-plugin/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["dsh-plugin", "extension", "locale", "icon.svg", "cordis.patch.yml", "docs"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

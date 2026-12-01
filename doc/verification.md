@@ -59,3 +59,43 @@
 - conflict/resolve ✓(node 直测): 双条 conflict 退出装载, resolve 保一条 active 其余 archived; resolve 工具+/memory resolve 命令就绪
 - consolidate 三 op ✓(node 直测 merge/supersede/expire 状态流转); /memory consolidate 命令就绪(单拨号+快照 backups/ 保留 5 份+consolidation_log 审计); TUI 触发留抽查
 - 踲坑: INSERT 占位符漏 scope 列(sqlite 报 N values for M columns 需逐列数), 首验失败于落库层非拨号层——拨号 OK 与落库 OK 要分开验证
+
+## M7 任务模型重构验证结论(2026-11-25)
+
+- 基线对账: 改前 test.mjs 24 断言 22 过 2 败 — 败因是用例拿单字母 `x`/`y` 当探针, 撞上全局事实的子串去重(factsForLoad 含 global; 11-23 新增的全局事实含这两个字母), 返回 dup 而非 rejected; 探针改 `__reject_probe_1/2__` 后 24/24
+- 改后 test.mjs 50/50(+26: add 分诊/顶替保留进度/排队与未接手不能划步/接手启动/归档写流水/cancel/注入段摘要与清单/归位(带 pid 与全库分支)/提醒器)
+- headless 真会话冒烟(临时项目预置 2 条 active, 模拟旧模型遗留): 开账归位 → 模型回显系统提示段「▣ 进行中 T135 冒烟任务 [1/2] 本会话未接手 / ▦ 排队 2(按创建序)」; 真实工具调用 bash `echo hi` + task add when=now(顶替 T135 回排队且保留 [x]) + step + list 全部符合; 日志无 error; 测后临时项目行与文件已清
+- **踩坑**: 给 normalizeProjects 加 pid 参数做测试隔离时, 全库分支漏了 `.all()`, 单测只测了带 pid 的分支 → 全绿; 真会话开账即抛 `rows is not iterable`(pi 吞 handler 异常继续跑, 工具照常可用, 但归位没执行, list 里出现两个进行中)。修法: 两个分支都补用例。教训: **拆分支后每条分支都要有用例; 改动流程第 3 步(真工具调用冒烟)不可省**
+- 存量归位实测: 11 条 active → 5 进行中(T132/T122/T80/T130/T127) + 6 排队(T115/T119/T74/T77/T123/T126), 每项目 ≤1, 被降级者 updated_at 未动
+- 联带修复: carliber-context `src/core/ledger.ts`(及部署副本)改读 tasks.db + `[进行中]/[排队]` 标签; node 直测 zhpt-ju 返回 1 进行中 + 4 排队, carliber-context 返回 T132, 不存在的项目返回空; `npm run typecheck` / `npm run build` 通过
+- **补验(同日, 用户指出验证没走完不得提交后补做)**:
+  - 同一会话重开恢复接手 / 新会话不继承(临时项目, 真会话 3 次): 会话 A `continue` → 会话 B `pi -p -c` 续接同一会话文件, 直接 `step` 成功(task_sessions 只记 A 的会话键) → 新会话 C `step` 返回「Error: T134 本会话未接手; 先 task continue 134」✓
+  - TUI 实测(本机无 tmux, 用 `script` 伪终端起真 TUI 两轮): 开账提示「台账归位 1 条进行中任务转排队」; widget 未接手「▣ 进行中 T135 TUI预置B · 本会话未接手 / ◇ 项目 进行中 1 · 排队 1」, 接手后「▣ T135 TUI预置B / [ ] b1 / [ ] b2」; `/tasks` 输出标题+目标+清单; `/memory stats` 正常输出; `/quit` 退出码 0 ✓
+  - test.mjs 补 widget 3 断言(未接手摘要行 / 接手后清单 / 被顶替者清出), 53/53
+  - carliber-context 端到端: `auto-off-test.mjs` 6/6、`m4-test.mjs` 5/5(预热注入 → memo_submit → in-context 接管 → 六字段 → 未拨 flash); m4 摘要的「进行中」段带出台账 T133, 说明 ledger.ts 改读 tasks.db 在真实压缩链路生效; config/settings 已恢复(autoCompact 仍为 false)
+- 未验: 无
+
+## M8 多余提醒治理验证结论(2026-11-30)
+
+- 起因与实证: 2026-11-29/30 一个日志周报会话收到 5 条注入, 逐条对照会话 jsonl 复盘, 3 条多余 — ①规则段 consecutive-edit+edit-before-read 假阳性(周报是 write→read→edit 合规; 命中来自后面 codemode 里两次重写自己刚建的 /tmp 脚本: 计数跨文件累计 + 自写文件当未读) ②advisor drift 误报(任务 T140 刚归档, listTasks 只剩排队 T80, 被当"活跃任务"判范围漂移) ③ls|head 词面命中但并未下"不存在"结论(词面提醒合理, 不计缺陷)。另查实: analysis-then-edit 旧正则含"检查/分析"等词, "检查一下并修复"这类指令句也命中; advisor 的 steer 消息以 user 身份触发 before_agent_start 会覆盖 lastPrompt(按 pi 文档推断, 本会话未实际触发)
+- 改动(6 文件): detector.ts(editStreaks 按文件 Map / writtenPaths / isAnalysisPrompt: 注入标头排除 + 行动指令与分句祈使排除 / matchDetail 返回脱敏触发摘要) · index.ts(sessionTaskContext 替代 activeTaskLines; dropDuplicateHits; emitLessons: 即时段 + agent_end 回合末合并段, 每 run ≤2 段; 索引只装载 high/critical/本项目; reminder_log 写入) · advisor.ts(prompt 任务口径 + drift 说明; 起草查重; loggedCall 包装四类拨号) · task.ts(sessionTaskContext; 排队 >7 天只计数) · db.ts(reminder_log/call_log + reminderStats + findDraftDuplicate) · commands.ts(/memory log|noise|useful)
+- test.mjs 75/75(原 53, +22: 三检测面 6 + isAnalysisPrompt 7 + 两路去重 1 + 起草查重 2 + 任务口径与排队折叠 3 + 日志 3)
+- headless 真会话冒烟(`pi -p --no-session`, 临时目录, 新代码): 让模型执行 `ls … | head -3` → 规则段即时段注入并落 reminder_log(L3 rule, trigger=`seg=即时 bash «ls …»`) → advisor 拨号 1500ms 成功落 call_log, 未重复 lesson-hit; 输出无 error, 退出码 0; 冒烟产生的 reminder_log 行与 hit 计数已回退(call_log 保留 1 条)
+- 命令层 node 直测: /memory log、noise、stats.reminders 正常。**踩坑**: 首版 listReminders 用真值判断, 空串(ephemeral 会话)被当"全部会话", `/memory noise` 会误标全部 — 改为 `=== null` 才取全部, ephemeral 会话拒绝标注
+- 库内清理(备份 backups/pre-fix-20261130-0927xx/): pending 精确重复(同 scope 同 pattern)归档 18 条 68→50(如 sleep×13 留最早 1 条); l:draft-20261129155408-thb 去 detector(原 pattern `周报|work-log` 过宽); facts 归档"已固定 -t 48"(被绑核实测取代) 75→74
+- 未验: /reload 后 TUI 实战(漂移误报率、回合末合并段在流式会话的送达、/memory 命令显示)
+- 未做(待拍板): 67 服务器相关 10 条 facts 未改 scope(recall 工具只查 global+当前项目, 改后其它项目会话查不到); severity 未动(设计规定手动门; 高命中零失败候选: sleep-long-wait 243/1、edit-before-read 195/0、ls-head-false-absence 82/0、consecutive-edit 73/0、nohup-silent-launch 76/1、rules-file-edit-guard 44/0); no-task-ledger 的 sawTaskCall 会话级永久静默(范围外); 同一目录多会话并行时 add when=now 互相顶替(T141 做到一半被另一会话的 T142 顶回排队, 本会话无法划步)
+
+## M9 DSH 插件移植验证结论(2026-12-01)
+
+- 目标与拍板: 用户拍板"移植成 DSH 插件让当前 DSH 会话也有三库"(与 pi 共用同一份 `~/.local/state/carliber-memory/`); todo/task 双轨问题拍板 b(no-task-ledger 把 DSH todo_write 视同已登记)
+- DSH API 调研(读 app.asar 内 0.2.2-rc.5 源码, 子代理产出): 工具=ctx.tools.register(parameters=受控 JSON Schema 子集, **output.schema+render 强制**, render 产出模型可见 content) / 系统提示=systemPrompt.section(order 排序, 文本函数每次组装求值) / 每轮注入=agent.inject(不唤醒)与 agent.steer(唤醒), 消息= user 角色+source.kind 自标 / 工具拦截=tools/pre-execute waterfall(**只 allow/deny/cancel/ask, 参数不可改写**) / 持久事件(含 turn/end、compaction/*、user/message)只有 session/event 总线 / 斜杠命令=ctx.commands.register(Host-only 即可, 文本只进 UI) / 存储=插件进程内 node:sqlite 可直接用(Electron 44/Node 24, 发行版自用先例) / 会话 cwd=session.header.cwd
+- 映射决策: pi session_start→agent/created(开账+归位+结算异常会话); tool_call(L6 硬闸)+tool_execution_start→tools/pre-execute(先 next() 再 deny, gate→行为采集→noteToolStart); turn_end×2+agent_end→session/event 的 turn/end(软注入→合并段→advisor 拨号); session_shutdown 结账→agent/disposed(就地取末条 assistant 文本写 sessions 表, 免解 zstd 会话日志); before_agent_start 的 sections→agent-scoped systemPrompt.section(每 agent 一份, 文本闭包该会话 slug); 压缩族→compaction/start|end(挂起重放)
+- 多会话架构: DSH 单 Host 进程多会话, extension 模块全局(detector/task)靠 bind() 会话切换时重绑(resetDetector+openLedger); DSH 层状态(injected/advisorNoted/turnActions…)按 sessionId 入 Map
+- 验证:
+  - 模块加载: Electron RUN_AS_NODE 原生跑 .ts(Node 24 类型剥离, extension 模块间 .ts 后缀显式 import 天然合规), index.js→extension/*.ts 直通
+  - mock 全链路 probe/dsh-smoke.mjs 11/11: 7 工具注册/5 命令注册/装载段+台账段 section/普通工具放行/真实 advisor 拨号(call_log ok=1)/软注入 1 条/会话状态 slug/结账落库/`/memory stats`/`/tasks`; (rm -rf / 探针未被硬闸——库内无 critical+detector 教训, 与 pi 行为一致)
+  - 安装: plugin_manager install_bundle(仓库根为 bundle 包, link 安装)→application=applied(HMR); 本会话(装前已开的会话)工具面即时出现 7 工具, 真实调用 `recall` 返回 3 条 facts——真宿主进程+真库端到端 ✓
+  - todo_write 视同登记: node 直测 noteToolStart('todo_write') 后 3 次 bash 不再 nag; test.mjs 74/75(唯一 FAIL 为 reminderStats 既有环境耦合: 测试假设库内无近 1 天注入, 真实库 11-30 晚间 21 条落在窗口内; 与本次改动无关, 11-30 当天跑为 75/75)
+- 未验(需用户配合): 新会话的系统提示装载段与 /memory 斜杠命令显示(本会话 agent 先于安装创建, 无 sections; 命令在 Web 斜杠菜单); detector 的 todo_write 改动需重启 Desktop 生效(模块根不在 HMR root)
+- 已知简化(v1): injected 去重不跨 Host 重启重建(重启后允许教训重注入一次); 结账摘要=末条 assistant 文本截断(非拨号概括); 起草/跳过通知降级为 reminder_log L0 流水; 并发会话交替时 detector 的编辑追踪互相重置(精度损失不影响正确性)

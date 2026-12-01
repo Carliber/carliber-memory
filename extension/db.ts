@@ -7,7 +7,8 @@ import { mkdirSync, writeFileSync, readdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const STATE_DIR = join(homedir(), ".local", "state", "carliber-memory");
+/** 环境变量 CARLIBER_STATE_DIR 可重定向数据目录(pi 与 DSH 插件共用;缺省不变) */
+export const STATE_DIR = process.env.CARLIBER_STATE_DIR ?? join(homedir(), ".local", "state", "carliber-memory");
 const LESSONS_PATH = join(STATE_DIR, "lessons.db");
 const FACTS_PATH = join(STATE_DIR, "facts.db");
 
@@ -25,6 +26,7 @@ export function getLessonsDb(): DatabaseSync {
   if (!lessonsDb) {
     mkdirSync(STATE_DIR, { recursive: true });
     lessonsDb = open(LESSONS_PATH);
+    ensureLogTables();
   }
   return lessonsDb;
 }
@@ -311,6 +313,38 @@ export function buildDetectorJson(keywords: unknown): string | null {
     : null;
 }
 
+/**
+ * 起草查重(2026-11-30): 同触发词(归一化后同 pattern)或标题字符二元组 Jaccard ≥ 0.6 视为同一教训;
+ * 池 = 未归档的 pending/active(本 scope + global)。止住同一模式被反复起草堆满待审队列(曾 sleep 一词 13 条)
+ */
+export function findDraftDuplicate(title: string, detectorJson: string | null, scope: string): string | null {
+  const rows = getLessonsDb()
+    .prepare("SELECT id, title, detector_json FROM lessons WHERE status IN ('pending','active') AND scope IN (?, 'global')")
+    .all(scope) as unknown as { id: string; title: string; detector_json: string | null }[];
+  const normPattern = (det: string | null): string | null => {
+    try {
+      const d = JSON.parse(det ?? "null") as { pattern?: string } | null;
+      return d?.pattern ? d.pattern.split("|").map((s) => s.trim()).sort().join("|") : null;
+    } catch { return null; }
+  };
+  const bigrams = (s: string): Set<string> => {
+    const t = s.replace(/[\s\p{P}]/gu, "");
+    const out = new Set<string>();
+    for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
+    return out;
+  };
+  const pat = normPattern(detectorJson);
+  const bg = bigrams(title);
+  for (const r of rows) {
+    if (pat && normPattern(r.detector_json) === pat) return r.id;
+    const ob = bigrams(r.title);
+    let inter = 0;
+    for (const g of bg) if (ob.has(g)) inter++;
+    if (inter && inter / (bg.size + ob.size - inter) >= 0.6) return r.id;
+  }
+  return null;
+}
+
 /** advisor 起草教训 → pending(必审批); severity 上限 high(无 critical 起草权), origin=advisor */
 export function insertLessonDraft(title: string, advice: string, severity: string, scope: string, detectorJson: string | null = null): string {
   const sev = ["low", "medium", "high"].includes(severity) ? severity : "medium";
@@ -326,6 +360,76 @@ export function writeFailureLog(project: string, lessonId: string | null, cluste
   getLessonsDb()
     .prepare("INSERT INTO failure_log(ts, project, lesson_id, cluster, evidence) VALUES (?,?,?,?,?)")
     .run(now(), project, lessonId, cluster, evidence);
+}
+
+// ---------- 注入与拨号日志(2026-11-30: 每条注入/每次拨号落一行, 供 /memory log|stats 统计打扰与误报) ----------
+
+function ensureLogTables(): void {
+  const db = getLessonsDb();
+  db.exec("CREATE TABLE IF NOT EXISTS reminder_log (id INTEGER PRIMARY KEY, ts TEXT, session TEXT, project TEXT, level TEXT, source TEXT, kind TEXT, lesson_id TEXT, trigger_txt TEXT, text TEXT, feedback TEXT, feedback_at TEXT)");
+  db.exec("CREATE TABLE IF NOT EXISTS call_log (id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, ok INTEGER, ms INTEGER, detail TEXT, error TEXT)");
+}
+
+export interface ReminderRow {
+  id: number; ts: string; session: string | null; project: string | null; level: string | null; source: string | null;
+  kind: string | null; lesson_id: string | null; trigger_txt: string | null; text: string | null; feedback: string | null;
+}
+
+/** 一条注入流水: level L2–L6 / source rule|advisor / kind lesson|drift|correct|halt|block */
+export function logReminder(r: { session: string | null; project: string; level: string; source: string; kind: string; lessonId?: string | null; trigger?: string | null; text?: string | null }): number {
+  const res = getLessonsDb()
+    .prepare("INSERT INTO reminder_log(ts, session, project, level, source, kind, lesson_id, trigger_txt, text) VALUES (?,?,?,?,?,?,?,?,?)")
+    .run(now(), r.session, r.project, r.level, r.source, r.kind, r.lessonId ?? null, r.trigger ? r.trigger.slice(0, 160) : null, r.text ? r.text.slice(0, 200) : null);
+  return Number(res.lastInsertRowid);
+}
+
+/** 最近 limit 条注入(session=null 取全部会话; 空串=无会话标识的 ephemeral 会话, 不回退到全部); 新的在前 */
+export function listReminders(session: string | null, limit = 10): ReminderRow[] {
+  const db = getLessonsDb();
+  return (session === null
+    ? db.prepare("SELECT * FROM reminder_log ORDER BY id DESC LIMIT ?").all(limit)
+    : db.prepare("SELECT * FROM reminder_log WHERE session = ? ORDER BY id DESC LIMIT ?").all(session, limit)) as unknown as ReminderRow[];
+}
+
+/** 标注某会话最近 n 条注入为噪音/有用(误报率的唯一人工口径, /memory noise|useful [N]) */
+export function feedbackRecent(session: string, feedback: "noise" | "useful", n = 1): number {
+  const ids = listReminders(session, n).map((r) => r.id);
+  if (!ids.length) return 0;
+  const r = getLessonsDb()
+    .prepare(`UPDATE reminder_log SET feedback = ?, feedback_at = ? WHERE id IN (${ids.map(() => "?").join(",")})`)
+    .run(feedback, now(), ...ids);
+  return Number(r.changes);
+}
+
+/** 一次拨号流水: ok/耗时/摘要(脱敏元数据)/错误 */
+export function logCall(kind: string, ok: boolean, ms: number, detail?: string, error?: string): void {
+  getLessonsDb()
+    .prepare("INSERT INTO call_log(ts, kind, ok, ms, detail, error) VALUES (?,?,?,?,?,?)")
+    .run(now(), kind, ok ? 1 : 0, ms, detail ? detail.slice(0, 400) : null, error ? error.slice(0, 200) : null);
+}
+
+/** 注入统计(近 N 天): 总量/按级别/按来源/按教训(含噪音标注)/advisor 各 kind/拨号成功率与耗时 */
+export function reminderStats(days = 7): Record<string, unknown> {
+  const db = getLessonsDb();
+  const since = new Date(Date.now() - days * 86400_000).toISOString();
+  const by = (where: string) => Object.fromEntries(
+    (db.prepare(`SELECT ${where} k, COUNT(*) n FROM reminder_log WHERE ts >= ? GROUP BY k`).all(since) as unknown as { k: string; n: number }[]).map((r) => [String(r.k), r.n]),
+  );
+  const lessons = db.prepare("SELECT lesson_id, COUNT(*) n, SUM(feedback='noise') noise, SUM(feedback='useful') useful FROM reminder_log WHERE ts >= ? AND lesson_id IS NOT NULL GROUP BY lesson_id ORDER BY n DESC LIMIT 15")
+    .all(since) as unknown as { lesson_id: string; n: number; noise: number | null; useful: number | null }[];
+  const calls = (db.prepare("SELECT kind, COUNT(*) n, SUM(ok) ok, AVG(ms) ms FROM call_log WHERE ts >= ? GROUP BY kind").all(since) as unknown as { kind: string; n: number; ok: number | null; ms: number | null }[]);
+  const marked = db.prepare("SELECT COUNT(*) n, SUM(feedback='noise') noise FROM reminder_log WHERE ts >= ? AND feedback IS NOT NULL").get(since) as { n: number; noise: number | null };
+  const total = (db.prepare("SELECT COUNT(*) n FROM reminder_log WHERE ts >= ?").get(since) as { n: number }).n;
+  return {
+    days,
+    total,
+    byLevel: by("level"),
+    bySource: by("source"),
+    advisorKinds: by("kind"),
+    noiseRate: marked.n ? `${marked.noise ?? 0}/${marked.n}` : "0/0(未标注; 用 /memory noise|useful [N])",
+    topLessons: lessons.map((r) => ({ lesson: r.lesson_id, n: r.n, noise: r.noise ?? 0, useful: r.useful ?? 0 })),
+    calls: calls.map((r) => ({ kind: r.kind, n: r.n, ok: r.ok ?? 0, avgMs: Math.round(Number(r.ms ?? 0)) })),
+  };
 }
 
 // ---------- diary ----------
@@ -365,5 +469,6 @@ export function stats(): Record<string, unknown> {
     lessons: { byStatus: Object.fromEntries(lessons.map((r) => [r.status, r.n])), activeBySeverity: Object.fromEntries(sev.map((r) => [r.severity, r.n])) },
     facts: { byStatus: Object.fromEntries(facts.map((r) => [r.status, r.n])) },
     counters: { lessonHit: hits.n, lessonFailure: fails.n, factRecall: recall.n },
+    reminders: reminderStats(7),
   };
 }
