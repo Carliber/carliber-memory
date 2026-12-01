@@ -18,10 +18,10 @@ Agent 认知存储: 教训(实时防错)/事实·偏好·决策(任务粒度)/�
 
 ## 自动行为
 
-- 每轮系统提示装载段: 本项目 facts + 近 3 天 diary + 高危/本项目教训索引
+- 每轮系统提示装载段: 本项目 facts(1600 字符预算, updated_at 降序, 溢出尾行提示走 recall) + 近 3 天 diary + 高危/本项目教训索引(休眠教训除外)
 - 规则段: 教训关键词/内置检测面命中 → 软注入(每 run ≤2 段); severity=critical → 工具调用前硬闸(deny)
 - 语义段: 每轮行为元数据拨 glm-5.3-flash 审查(脱敏: 只有工具名/路径尾/命令行, 永不含文件内容), 可 steer 插话纠正
-- 任务归档/会话结束自动沉淀与结账
+- 任务归档/会话结束自动沉淀与结账; 归档沉淀后检查梳理闸门(24h 间隔+新增 ≥8 条才拨号自动 consolidate)
 
 ## 限制(v1)
 
@@ -36,6 +36,8 @@ Agent 认知存储: 教训(实时防错)/事实·偏好·决策(任务粒度)/�
 # ZCode 宿主层(M10)
 
 ZCode(插件体系: hooks + MCP)第三宿主, 真源 `zcode-plugin/`, 与 pi/DSH 共用同一份三库。ZCode 无插件内常驻模块: **hook 逐事件起独立进程**, 会话状态(detector 快照 + 注入去重集 + pending 注入队列)落 `STATE_DIR/zcode/<session_id>.json`(原子写), 经 `detector.ts` 的 snapshotDetector/restoreDetector 跨进程传递。
+
+M11 三件套(装载段预算/教训休眠/自动 consolidate)为内核行为, 三宿主同享; ZCode 侧装载段经 SessionStart hook 一次性注入, 预算尾行与休眠过滤同样生效, dormancy 展示命令在 pi/DSH 侧。
 
 ## 安装(user 级, 所有工作区生效)
 

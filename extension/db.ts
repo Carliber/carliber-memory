@@ -64,6 +64,7 @@ export interface Lesson {
   scope: string;
   counters: { hit: number; failure: number; recall: number };
   last_failure_at: string | null;
+  created_at: string;
 }
 
 function rowToLesson(r: Record<string, unknown>): Lesson {
@@ -76,6 +77,7 @@ function rowToLesson(r: Record<string, unknown>): Lesson {
     severity: String(r.severity ?? "medium"), detector, status: String(r.status),
     origin: r.origin ? String(r.origin) : null, scope: String(r.scope),
     counters, last_failure_at: r.last_failure_at ? String(r.last_failure_at) : null,
+    created_at: String(r.created_at ?? ""),
   };
 }
 
@@ -84,6 +86,18 @@ export function listActiveLessons(scope: string): Lesson[] {
   return (getLessonsDb()
     .prepare("SELECT * FROM lessons WHERE status = 'active' AND scope IN ('global', ?) ORDER BY id")
     .all(scope) as unknown as Record<string, unknown>[]).map(rowToLesson);
+}
+
+// ---------- 教训休眠(M11, MemoryBank 衰减式): 只裁装载索引; 规则命中/硬闸/advisor 全不受影响 ----------
+export const DORMANT_MIN_HITS = 20;
+export const DORMANT_QUIET_DAYS = 30;
+
+/** 高命中零失败且久无犯错的教训退出装载索引; 行为真发生仍会命中注入(自然苏醒), 记一次 failure 即立刻苏醒 */
+export function isLessonDormant(l: Lesson): boolean {
+  if (l.severity === "critical") return false; // 用户钉死的最 hot 层永不休眠
+  if ((l.counters.hit ?? 0) < DORMANT_MIN_HITS || (l.counters.failure ?? 0) !== 0) return false;
+  const anchor = l.last_failure_at || l.created_at;
+  return !!anchor && Date.now() - Date.parse(anchor) >= DORMANT_QUIET_DAYS * 86400_000;
 }
 
 export function listLessonsByStatus(status: string): Lesson[] {
@@ -120,7 +134,7 @@ export function bumpLessonCounter(id: string, field: "hit" | "failure" | "recall
 export interface Fact {
   id: string; content: string; tags: string | null; valid_until: string | null;
   scope: string; status: string; origin: string | null;
-  counters: { recall: number }; created_at: string;
+  counters: { recall: number }; created_at: string; updated_at: string | null;
 }
 
 function rowToFact(r: Record<string, unknown>): Fact {
@@ -131,6 +145,7 @@ function rowToFact(r: Record<string, unknown>): Fact {
     valid_until: r.valid_until ? String(r.valid_until) : null, scope: String(r.scope),
     status: String(r.status), origin: r.origin ? String(r.origin) : null,
     counters: { recall }, created_at: String(r.created_at),
+    updated_at: r.updated_at ? String(r.updated_at) : null,
   };
 }
 
@@ -141,6 +156,26 @@ export function factsForLoad(scope: string): Fact[] {
     .all(scope) as unknown as Record<string, unknown>[];
   const n = now();
   return rows.map(rowToFact).filter((f) => !f.valid_until || f.valid_until > n);
+}
+
+// ---------- 装载段预算(M11, Claude index 模式): 索引注入有字节上限, 溢出走 recall 惰性加载 ----------
+export const FACTS_LOAD_BUDGET = 1600; // 字符
+
+/** 预算版装载: 按 updated_at 降序(近期活跃优先)截断, 溢出计数供宿主拼尾行提示 */
+export function factsForLoadBudgeted(scope: string, maxChars: number = FACTS_LOAD_BUDGET): { list: Fact[]; hidden: number } {
+  const sorted = factsForLoad(scope).sort((a, b) => {
+    const ka = a.updated_at || a.created_at, kb = b.updated_at || b.created_at;
+    return ka === kb ? 0 : ka < kb ? 1 : -1;
+  });
+  const list: Fact[] = [];
+  let used = 0;
+  for (const f of sorted) {
+    const cost = f.content.length + (f.tags?.length ?? 0) + 12; // 12≈标头/[全局]标记开销
+    if (list.length > 0 && used + cost > maxChars) break;
+    list.push(f);
+    used += cost;
+  }
+  return { list, hidden: sorted.length - list.length };
 }
 
 export function searchFacts(kw: string): Fact[] {
@@ -300,6 +335,24 @@ export function applyConsolidation(ops: Array<{ op: string; ids?: string[]; merg
     while (snaps.length > 5) unlinkSync(join(dir, snaps.shift() as string));
   } catch { /* 快照失败不阻断梳理 */ }
   return { applied, summary: parts.join(" ") || "无变更" };
+}
+
+// ---------- 自动梳理闸门(M11, Mem0/sleep-time 模式): 首次消费 consolidation_log ----------
+export const CONSOLIDATE_NEW_SINCE = 8;      // 距上次梳理新增 N 条即到期
+export const CONSOLIDATE_FIRST_AT = 12;      // 从未梳理过: active 达 N 条即到期
+export const CONSOLIDATE_INTERVAL_MS = 86400_000; // 梳理间隔下限
+
+/** scope 精确口径: 24h 间隔外且新增 ≥8 条; 从未梳理过则 active ≥12 条 */
+export function consolidateDue(scope: string): boolean {
+  const db = getFactsDb();
+  const last = db.prepare("SELECT ts FROM consolidation_log WHERE scope = ? ORDER BY ts DESC LIMIT 1").get(scope) as { ts: string } | undefined;
+  if (last && Date.now() - Date.parse(last.ts) < CONSOLIDATE_INTERVAL_MS) return false;
+  if (!last) {
+    const n = db.prepare("SELECT COUNT(*) n FROM facts WHERE scope = ? AND status = 'active'").get(scope) as { n: number };
+    return Number(n.n) >= CONSOLIDATE_FIRST_AT;
+  }
+  const fresh = db.prepare("SELECT COUNT(*) n FROM facts WHERE scope = ? AND created_at > ?").get(scope, last.ts) as { n: number };
+  return Number(fresh.n) >= CONSOLIDATE_NEW_SINCE;
 }
 
 // ---------- advisor drafts(M3 写管线) ----------

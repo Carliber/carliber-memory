@@ -15,7 +15,7 @@ import * as DB from "../extension/db.ts";
 import * as TL from "../extension/task.ts";
 import * as DET from "../extension/detector.ts";
 import {
-  callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt,
+  callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt, maybeAutoConsolidate,
 } from "../extension/advisor.ts";
 
 // pi index.ts 同款预算
@@ -120,17 +120,21 @@ export function disposeSession(agent) {
 // ---------- 装载段(系统提示, agent-scoped section 用) ----------
 export function buildOpenSection(st) {
   const parts = [];
-  const facts = DB.factsForLoad(st.slug);
+  // M11 预算装载: updated_at 降序截断, 溢出尾行提示走 recall
+  const { list: facts, hidden } = DB.factsForLoadBudgeted(st.slug);
   if (facts.length) {
     parts.push("[项目记忆 facts]");
     for (const f of facts) parts.push(`- ${f.content}${f.tags ? ` (${f.tags})` : ""}${f.scope === "global" ? " [全局]" : ""}`);
+    if (hidden > 0) parts.push(`- …另有 ${hidden} 条更早记忆未装载, 需要时用 recall 查询`);
   }
   const diary = DB.diarySince(st.slug, 3);
   if (diary.length) {
     parts.push("[近 3 天任务流水 diary]");
     for (const d of diary) parts.push(`- ${d.ts.slice(5, 16)} ${d.title}${d.outcome ? ` — ${d.outcome}` : ""}`);
   }
-  const lessons = DB.listActiveLessons(st.slug).filter((l) => l.severity === "high" || l.severity === "critical" || l.scope !== "global");
+  // M11 休眠: 高命中零失败 30 天无犯错的教训退出索引(规则命中/硬闸/advisor 不受影响)
+  const lessons = DB.listActiveLessons(st.slug)
+    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !DB.isLessonDormant(l));
   if (lessons.length) {
     parts.push("[教训索引(高危+本项目) — 完整教训在错误发生时自动注入, 勿凭索引自行猜测内容]");
     for (const l of lessons) {
@@ -329,6 +333,7 @@ export function settleTaskFacts(st, t) {
         DB.settleFact(c.content, c.tags ?? null, st.slug, c.action, c.supersedes);
       }
       if (r.outcome) DB.updateDiaryOutcome(`T${t.id}`, r.outcome);
+      await maybeAutoConsolidate(st.slug); // M11: 归档沉淀后顺手检查梳理闸门
     } catch { /* 沉淀失败不阻断归档 */ }
   })();
 }

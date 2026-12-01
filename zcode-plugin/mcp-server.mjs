@@ -11,7 +11,7 @@ import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import * as DB from "../extension/db.ts";
 import * as TL from "../extension/task.ts";
-import { callSettleTask } from "../extension/advisor.ts";
+import { callSettleTask, maybeAutoConsolidate } from "../extension/advisor.ts";
 
 const cwd = process.cwd();
 const slug = basename(cwd || "global");
@@ -31,6 +31,7 @@ function onArchived(t) {
       });
       for (const c of r.facts.slice(0, 5)) DB.settleFact(c.content, c.tags ?? null, slug, c.action, c.supersedes);
       if (r.outcome) DB.updateDiaryOutcome(`T${t.id}`, r.outcome);
+      await maybeAutoConsolidate(slug); // M11: 归档沉淀后顺手检查梳理闸门
     } catch { /* 沉淀失败不阻断归档 */ }
   })();
 }

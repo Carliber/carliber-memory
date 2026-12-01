@@ -113,3 +113,19 @@
   - 踩坑三则: ①lib.mjs 漏 import writeFileSync→saveState ReferenceError 被 try/catch 静默吞(hook fail-open 放大静默性, spawnSync stderr 必须显式看) ②insertLessonDraft severity 钳到 high(起草上限纪律)→critical 造数须 SQL 直升 ③内核不建表, 冒烟临时库必须拷真实库取 schema
 - 未验(需用户 UI 配合): 市场安装(仓库根路径)+重启后真实会话抽查——mcp__carliber__recall 返回真数据 / SessionStart 装载段可见 / /memory /tasks /lesson 命令可用; 通过后设置里关闭 ZCode 内置记忆(memoryEnabled=false, `~/.zcode/cli/memories/` 弃用不改删)
 - 已知简化(v1): 无 SessionEnd(结账靠跨宿主收账+摘要机会落); L4/L5 降级下轮注入; 装载段会话级一次性(中途新增 facts 不热更); 台账 key 项目级(并发会话共行); advisor 凭据沿用 ~/.pi/agent/*; sessions/projects 两命令不做; 命令/清单改动需 bump version+市场刷新(缓存副本), hooks/MCP 活源即时生效
+
+## M11 记忆系统优化三件套验证结论(2026-12-01)
+
+- 起因: 用户要求"找记忆相关论文/权威项目对比分析能否优化"; 8 方向 20+ 来源调研(Mem0 arXiv:2504.19413 两阶段 ADD/UPDATE/DELETE/NOOP、Zep arXiv:2501.13956 双时态 KG、A-MEM arXiv:2502.12110 Zettelkasten、MemGPT/Letta 自编辑+分页、MemoryBank arXiv:2305.10250 艾宾浩斯衰减、HippoRAG arXiv:2405.14831、ExpeL arXiv:2308.10144 跨轨迹教训、Anthropic agent memory 组件论、MemOS arXiv:2507.03724)。对标结论: 骨架(CoALA 四类记忆/读一条管线/写一条管线)与领域同构, 五个差距取 P1 三件, P2 两件(recall 分词 OR / failure_log 簇批量开采)留观
+- 设计决策:
+  - 预算只裁装载段注入, 不动 factsForLoad(settle/consolidate 的拨号入参是给 LLM 的参考资料, 非注入预算问题); 排序键 updated_at 降序(recall++/settle 触碰会浮起); 首条必收(即便超预算); FACTS_LOAD_BUDGET=1600 字符
+  - 休眠纯计算不落库(零新状态); 判据 hit≥20 && failure===0 && severity!=="critical" && (last_failure_at ?? created_at)≥30 天; critical 豁免=用户钉死的最 hot 层; 苏醒=记 failure(bumpLessonCounter 刷 last_failure_at)或 /lesson fail; 只裁装载索引——规则段/软注入/L6 硬闸/advisor 教训索引全不变(行为真发生照常命中, 这本身就是"休眠教训还有用"的证据)
+  - 闸门口径: consolidateDue 用 scope 精确(与 diarySince 同口径); 无 log → active≥12 首触; 有 log → 24h 间隔外且 created_at>last 的新增≥8; maybeAutoConsolidate 挂归档沉淀后(四处: pi/dsh/zcode settleTaskFacts + mcp-server onArchived), 失败静默不阻断归档; 手动 /memory consolidate 不走闸门
+  - 文献明确不采纳: KG+PPR(HippoRAG/Graphiti, 个人规模收益负+违背零依赖)/向量检索(守 5000 条 YAGNI 纪律)/Mem0 自动 DELETE(矛盾双条+人工裁决是特性)/MemOS MemCube(微调场景)
+- 内核改动: db.ts(+3 函数+3 常量组; Fact/Lesson 接口补 updated_at/created_at 映射——排序与休眠锚点需要, 原先 SELECT * 拿到但 rowTo* 丢弃) / advisor.ts(+maybeAutoConsolidate, import 扩 4 个 db 符号) / 三宿主 buildOpenSection 同构小改(pi index.ts:159 / dsh state.js:122 / zcode lib.mjs; 尾行"…另有 N 条更早记忆未装载, 需要时用 recall 查询") / pi commands.ts + dsh commands.js /memory dormancy(用法串与 description 同步) / zcode memory.md 补一句边界
+- 验证:
+  - test.mjs 95/95(+13): 预算 3(最新必收即便超预算/首条吃满后截断+更旧出局/预算足够零隐藏)、休眠 5(锚点 fallback created_at/failure 苏醒/critical 豁免/新建不休眠/hit 不足)、闸门 4(无 log<12 false/无 log≥12 true/旧 log 出间隔+新增≥8 true/新 log 24h 内 false)
+  - **踩坑**: 预算断言首版用绝对值(hidden===2), 真实库跑挂——factsForLoad 是 scope IN ('global', scope), global 30+ 条真实 facts 混进排序与 hidden 计数; 教训: 内核测试凡跨 scope 口径的函数, 断言一律相对化(与 M9 reminderStats flake 同根: 测试跑在真实库上)
+  - zcode-smoke 28/28(+4): 3 条 700 字探针→装载段出现尾行+开场的"冒烟事实"被截出(排序在长探针后, 演示预算真实生效); 造旧 consolidation_log+8 新增→maybeAutoConsolidate **真实拨号** consolidation_log 1→2+reminder_log L0 consolidate 流水
+  - dsh-smoke 11/11 复跑(临时副本)无回归
+- 未验(需日常使用观察): 休眠名单实际收紧效果(预期首批: edit-before-read 195/0、ls-head-false-absence 82/0、consecutive-edit 73/0 等规则覆盖型教训退出索引, M8 名单)/自动梳理首触发时机(本项目 active facts 当前 <12, 等 settle 攒到阈值)/装载段 token 实际降幅(本会话 ~2500 → 预期 <1600+diary+索引)

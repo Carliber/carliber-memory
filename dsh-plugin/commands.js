@@ -46,8 +46,8 @@ export function registerCommands(ctx) {
   // ---- /memory 命令族 ----
   ctx.commands.register({
     name: "memory",
-    description: "carliber-memory: facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|log|noise|useful|stats",
-    input: { hint: "stats | facts | lessons [--pending] | search <kw> | approve <id> | log [N] [all] | ..." },
+    description: "carliber-memory: facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|dormancy|log|noise|useful|stats",
+    input: { hint: "stats | facts | lessons [--pending] | search <kw> | approve <id> | dormancy | log [N] [all] | ..." },
     handler: async (inv) => {
       const st = stOf(inv);
       const slug = st?.slug ?? "";
@@ -141,9 +141,15 @@ export function registerCommands(ctx) {
           const c = DB.feedbackRecent(st.key, cmd, n);
           return ok(c ? `已标注本会话最近 ${c} 条为 ${cmd}` : "本会话无可标注的注入记录");
         }
+        case "dormancy": {
+          // M11: 当前休眠的教训(只裁装载索引; 行为命中/硬闸/advisor 照常, 记 failure 即苏醒)
+          const rows = DB.listActiveLessons(slug).filter((l) => DB.isLessonDormant(l));
+          if (!rows.length) return ok("无休眠教训(判据: hit≥20 且零失败且 30 天无犯错; critical 永不休眠)");
+          return ok(`休眠教训 ${rows.length} 条(已退出装载索引, 行为命中照常注入):\n${rows.map((l) => `- ${l.severity} ${l.id} ${l.title} [hit=${l.counters.hit} fail=${l.counters.failure} last_fail=${(l.last_failure_at ?? l.created_at).slice(0, 10)}]`).join("\n")}`);
+        }
         case "stats":
         default: {
-          if (cmd && cmd !== "stats") return err("用法: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|log [N] [all]|noise [N]|useful [N]|stats");
+          if (cmd && cmd !== "stats") return err("用法: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|dormancy|log [N] [all]|noise [N]|useful [N]|stats");
           return ok(JSON.stringify(DB.stats(), null, 2));
         }
       }

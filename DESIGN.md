@@ -34,7 +34,7 @@ CREATE TABLE lessons (
   origin TEXT,                   -- manual | advisor | tool | import
   scope TEXT NOT NULL,           -- 'global' | '<project-slug>'
   counters_json TEXT,            -- {hit, failure, recall}; failure 纯统计, 不参与级别判定
-  last_failure_at TEXT,          -- 最后犯错时间; 长期不涨=休眠信号
+  last_failure_at TEXT,          -- 最后犯错时间; 长期不涨=休眠信号(M11 已实现: isLessonDormant 裁装载索引)
   created_at TEXT, updated_at TEXT
 );
 CREATE TABLE failure_log (       -- 犯错事件审计: failure 由此派生, 证据可回查
@@ -74,6 +74,7 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 -- 检索: 不建 FTS——个人库 ≤500 条, 装载时内存全扫+子串匹配微秒级, 零中文分词烦恼
 -- 升级路径: 库 >5000 条再议 FTS/embedding(现在 YAGNI)
 -- 装载: 开场拉当前项目(scope 命中)近 3 天 diary; 换项目只看新项目流水; 更早 /memory diary --since <N>d
+-- M11 装载预算: facts 注入按 updated_at 降序截 1600 字符(factsForLoadBudgeted), 溢出尾行提示走 recall 惰性查询; 教训休眠 isLessonDormant(hit≥20 零失败 30 天无犯错, critical 豁免)只裁装载索引, 规则命中/硬闸/advisor 不受影响; 自动梳理 consolidateDue(consolidation_log 首次被消费: 24h 间隔+新增≥8)挂归档沉淀后
 -- 写入: 任务 done/settle 钩子顺带写一行(与沉淀拨号同钩子, 零额外成本)
 ```
 

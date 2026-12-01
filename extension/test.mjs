@@ -5,8 +5,9 @@
  * 不含: 拨号类(网络)与 pi 事件类(需运行时)
  */
 import {
-  settleFact, resolveConflict, retainFact, applyConsolidation, factsForLoad,
-  getFactsDb, getLessonsDb, insertLessonDraft, getLesson, archiveFact, writeDiary, buildDetectorJson,
+  settleFact, resolveConflict, retainFact, applyConsolidation, factsForLoad, factsForLoadBudgeted,
+  isLessonDormant, consolidateDue,
+  getFactsDb, getLessonsDb, insertLessonDraft, getLesson, setLessonStatus, archiveFact, writeDiary, buildDetectorJson,
   logReminder, listReminders, feedbackRecent, reminderStats,
 } from "./db.ts";
 import { applyAdvisorResult, dropDuplicateHits, sanitizeNotes } from "./advisor.ts";
@@ -286,6 +287,55 @@ ok(matchDetail(ebread, "edit", { path: "/a.ts" }, false) === null, "快照恢复
 restoreDetector(null);
 const a2eProbe = { id: "l:snap-a", severity: "medium", detector: { name: "analysis-then-edit" } };
 ok(turnHits.size === 0 && matchDetail(a2eProbe, "edit", { path: "/d.ts" }, false) === null, "快照: restoreDetector(null) = 全新状态(lastPrompt 清空, analysis-then-edit 不命中)");
+
+// ---- M11: 装载段预算 / 教训休眠 / consolidate 闸门 ----
+const iso = (msAgo) => new Date(Date.now() - msAgo).toISOString();
+// 预算: updated_at 降序 + 截断 + hidden 计数
+getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run(SC);
+const fb1 = retainFact("旧短条: " + "甲".repeat(80), null, SC, null);
+const fb2 = retainFact("新长条: " + "乙".repeat(2000), null, SC, null);
+const fb3 = retainFact("中短条: " + "丙".repeat(80), null, SC, null);
+getFactsDb().prepare("UPDATE facts SET updated_at=? WHERE id=?").run(iso(10 * 86400_000), fb1.id);
+getFactsDb().prepare("UPDATE facts SET updated_at=? WHERE id=?").run(iso(0), fb2.id);
+getFactsDb().prepare("UPDATE facts SET updated_at=? WHERE id=?").run(iso(5 * 86400_000), fb3.id);
+const budgeted = factsForLoadBudgeted(SC, 300);
+ok(budgeted.list[0]?.id === fb2.id, "预算: 最新一条必收(即便超预算)");
+// 注: factsForLoad 含 global, 真实库 global 条数不固定 → 用相对断言(本 scope 两条旧出局 + hidden 覆盖它们)
+ok(budgeted.list.length === 1 && budgeted.hidden >= 2 && !budgeted.list.some((f) => f.id === fb1.id || f.id === fb3.id), "预算: 首条吃满预算后截断, 本 scope 更旧两条出局");
+ok(factsForLoadBudgeted(SC, 999999).hidden === 0, "预算: 预算足够时零隐藏");
+
+// 休眠: hit≥20 零失败 30 天无犯错 → true; failure/critical/新锚点 → false
+getLessonsDb().prepare("DELETE FROM lessons WHERE scope=?").run(SC);
+const dorm = insertLessonDraft("休眠探针", "探针指令", "high", SC, null);
+setLessonStatus(dorm, "active");
+const setL = (id, counters, lastFailureAt, createdAt, severity) =>
+  getLessonsDb().prepare("UPDATE lessons SET counters_json=?, last_failure_at=?, created_at=?, severity=? WHERE id=?")
+    .run(JSON.stringify(counters), lastFailureAt, createdAt, severity, id);
+const L = (id) => getLesson(id);
+setL(dorm, { hit: 25, failure: 0, recall: 0 }, null, iso(40 * 86400_000), "high");
+ok(isLessonDormant(L(dorm)) === true, "休眠: hit25/零失败/锚点40天前(无 last_failure_at 用 created_at) → 休眠");
+setL(dorm, { hit: 25, failure: 1, recall: 0 }, iso(40 * 86400_000), iso(40 * 86400_000), "high");
+ok(isLessonDormant(L(dorm)) === false, "休眠: 有失败记录(failure=1) → 苏醒");
+setL(dorm, { hit: 25, failure: 0, recall: 0 }, null, iso(40 * 86400_000), "critical");
+ok(isLessonDormant(L(dorm)) === false, "休眠: critical 永不休眠");
+setL(dorm, { hit: 25, failure: 0, recall: 0 }, null, iso(3 * 86400_000), "high");
+ok(isLessonDormant(L(dorm)) === false, "休眠: 新建教训(created_at 3 天前) → 不休眠");
+setL(dorm, { hit: 5, failure: 0, recall: 0 }, null, iso(40 * 86400_000), "high");
+ok(isLessonDormant(L(dorm)) === false, "休眠: hit 不足 20 → 不休眠");
+
+// 闸门: 无 log 看 active 总量, 有 log 看间隔+新增
+getFactsDb().prepare("DELETE FROM consolidation_log WHERE scope=?").run(SC);
+getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run(SC);
+getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run("global"); // global 混入不影响 scope 精确口径, 但保干净
+ok(consolidateDue(SC) === false, "闸门: 无 log 且 active<12 → false");
+for (let i = 0; i < 12; i++) retainFact(`闸门造数 ${i}: ${"丁".repeat(20)}`, null, SC, null);
+ok(consolidateDue(SC) === true, "闸门: 无 log 且 active≥12 → true");
+getFactsDb().prepare("INSERT INTO consolidation_log(ts, scope, ops_json, model, stats_json) VALUES (?,?,?,?,?)")
+  .run(iso(2 * 86400_000), SC, "[]", "test", "{}");
+ok(consolidateDue(SC) === true, "闸门: 旧 log(2 天前, 出 24h 间隔) 且新增 12≥8 → true");
+getFactsDb().prepare("INSERT INTO consolidation_log(ts, scope, ops_json, model, stats_json) VALUES (?,?,?,?,?)")
+  .run(iso(0), SC, "[]", "test", "{}");
+ok(consolidateDue(SC) === false, "闸门: 新 log(刚梳理过, 24h 内) → false");
 
 // ---- 清理(全部测试 scope 数据) ----
 getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run(SC);

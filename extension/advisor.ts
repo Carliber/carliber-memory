@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import {
   type Lesson, getLesson, bumpLessonCounter, insertLessonDraft, writeFailureLog,
   listActiveLessons, buildDetectorJson, findDraftDuplicate, logCall,
+  factsForLoad, applyConsolidation, consolidateDue, logReminder,
 } from "./db.ts";
 
 const MODEL_REF = { provider: "zai-coding-cn", id: "glm-5.3-flash" };
@@ -141,13 +142,25 @@ const CONSOLIDATE_SYSTEM = `你是记忆梳理器: 对单项目全部 facts 做�
 输出严格 JSON(无围栏): {"ops":[{"op":"merge","ids":["f:…","f:…"],"merged":"…"}]}, 无操作输出 {"ops":[]}`;
 
 export async function callConsolidate(scope: string, facts: Array<{ id: string; content: string }>): Promise<ConsolidateOp[]> {
-  const user = `【scope】${scope}\n【active facts】\n${facts.map((f) => `- ${f.id} ${f.content}`).join("\n")}`;
+  const user = `【scope】${scope}\n【active facts】\n${facts.map((f) => `- ${f.id} ${f.content}`).join("\n") || "(无)"}`;
   return loggedCall("consolidate", { facts: facts.length }, async () => {
     const text = await flashChat(CONSOLIDATE_SYSTEM, user, 600);
     const parsed = extractJsonGeneric<{ ops?: ConsolidateOp[] }>(text);
     if (!parsed || !Array.isArray(parsed.ops)) throw new Error(`梳理 JSON 解析失败: ${text.slice(0, 100)}`);
     return parsed.ops.filter((o) => o?.op && Array.isArray(o.ids));
   });
+}
+
+/** 自动梳理(M11): 闸门(consolidateDue)到期才拨号; 手动 /memory consolidate 不走此路径不受闸门限制。失败静默, 归档流程无感 */
+export async function maybeAutoConsolidate(scope: string): Promise<void> {
+  try {
+    if (!consolidateDue(scope)) return;
+    const facts = factsForLoad(scope).map((f) => ({ id: f.id, content: f.content }));
+    if (!facts.length) return;
+    const ops = await callConsolidate(scope, facts);
+    const r = applyConsolidation(ops, scope, MODEL_REF.id);
+    logReminder({ session: null, project: scope, level: "L0", source: "settle", kind: "consolidate", text: `自动梳理: ${r.summary}(应用 ${r.applied} 项)` });
+  } catch { /* 梳理失败不阻断归档; 宁缺勿乱 */ }
 }
 
 // ---------- 拨号公共层 ----------

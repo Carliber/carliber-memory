@@ -2,6 +2,14 @@
 
 > Agent 认知存储 pi 扩展: 教训/事实/任务三库 + 读写管线。设计文档=[DESIGN.md](../DESIGN.md)
 
+## 2026-12-01(晚)
+
+### M11 记忆系统优化三件套(T158, 文献对标驱动)
+- 需求: 用户要求调研记忆相关论文/权威实现并对比找改进点; 调研 20+ 来源(Mem0/Zep/A-MEM/MemGPT-Letta/MemoryBank/HippoRAG/ExpeL/Anthropic agent memory/MemOS), 结论=骨架正确, 落三个 P1: ①装载段 facts 无预算全量注入(实测单会话 ~2500 token, 全局服务器 facts 占大头) ②教训 hit/failure/last_failure_at 数据齐但无休眠消费(M8 已记录候选名单) ③consolidate 纯手动, consolidation_log 只写不读
+- 改动(内核三块 + 三宿主接线): db.ts +factsForLoadBudgeted(1600 字符预算, updated_at 降序, hidden 计数; Fact/Lesson 接口补 updated_at/created_at 映射) / +isLessonDormant(hit≥20 且零失败且 30 天无犯错, critical 豁免; 只裁装载索引, 规则命中/硬闸/advisor 全不受影响, 记 failure 即苏醒) / +consolidateDue(首次消费 consolidation_log: 无 log 看 active≥12, 有 log 看 24h 间隔+新增≥8); advisor.ts +maybeAutoConsolidate(闸门→callConsolidate→applyConsolidation→L0 流水, 失败静默); 三宿主 buildOpenSection(pi index.ts/dsh state.js/zcode lib.mjs)接预算尾行+休眠过滤; 四处归档挂点(pi/dsh/zcode settleTaskFacts + mcp-server onArchived)追加自动梳理; pi/dsh /memory dormancy 命令
+- 未采纳(明确出界): 知识图谱/向量检索(个人规模收益负, 守 5000 条阈值纪律)/Mem0 式自动 DELETE(矛盾是信号, 人工裁决是特性)/MemOS 参数记忆(场景不符); P2-4 recall 分词 OR 检索留观
+- 验证: test.mjs 95/95(+13: 预算 3/休眠 5/闸门 4; 预算断言用相对式——factsForLoad 含 global, 真实库 global 条数不固定); zcode-smoke 28/28(+4: 预算尾行+旧条被截/自动梳理真实拨号落 log+L0 流水); dsh-smoke 11/11 无回归; 明细 doc/verification.md §M11
+
 ## 2026-12-01(下午)
 
 ### M10 ZCode 插件移植 + 通用 MCP 层: 三宿主一份数据

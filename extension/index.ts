@@ -13,11 +13,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
-  type Lesson, listActiveLessons, factsForLoad, searchFacts, retainFact, archiveFact, settleFact,
+  type Lesson, listActiveLessons, factsForLoad, factsForLoadBudgeted, isLessonDormant,
+  searchFacts, retainFact, archiveFact, settleFact,
   resolveConflict, diarySince, updateDiaryOutcome, stats, writeDiary, bumpLessonCounter,
   insertLessonDraft, buildDetectorJson, logReminder,
 } from "./db.ts";
-import { callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt, type AdvisorNote } from "./advisor.ts";
+import { callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt, maybeAutoConsolidate, type AdvisorNote } from "./advisor.ts";
 import { resetDetector, setLastPrompt, noteToolStart, matchLesson, turnHits, hitTriggers } from "./detector.ts";
 import { registerMemoryCommands } from "./commands.ts";
 import * as TL from "./task.ts";
@@ -158,10 +159,12 @@ interface SectionEvent { systemPromptOptions: { sections: Record<string, string>
 
 function buildOpenSection(): string | null {
   const parts: string[] = [];
-  const facts = factsForLoad(sessionSlug);
+  // M11 预算装载: updated_at 降序截断, 溢出走 recall 惰性加载(尾行提示)
+  const { list: facts, hidden } = factsForLoadBudgeted(sessionSlug);
   if (facts.length) {
     parts.push("[项目记忆 facts]");
     for (const f of facts) parts.push(`- ${f.content}${f.tags ? ` (${f.tags})` : ""}${f.scope === "global" ? " [全局]" : ""}`);
+    if (hidden > 0) parts.push(`- …另有 ${hidden} 条更早记忆未装载, 需要时用 recall 查询`);
   }
   const diary = diarySince(sessionSlug, 3);
   if (diary.length) {
@@ -169,7 +172,9 @@ function buildOpenSection(): string | null {
     for (const d of diary) parts.push(`- ${d.ts.slice(5, 16)} ${d.title}${d.outcome ? ` — ${d.outcome}` : ""}`);
   }
   // 索引只列高危 + 本项目教训(2026-11-30): 通用教训每会话全量装载约 800 字且过半与 AGENTS.md 规则重复; 一般教训仅命中时注入
-  const lessons = listActiveLessons(sessionSlug).filter((l) => l.severity === "high" || l.severity === "critical" || l.scope !== "global");
+  // M11 休眠: 高命中零失败且 30 天无犯错的教训退出索引(规则命中/硬闸/advisor 不受影响, 记 failure 即苏醒)
+  const lessons = listActiveLessons(sessionSlug)
+    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l));
   if (lessons.length) {
     parts.push("[教训索引(高危+本项目) — 完整教训在错误发生时自动注入, 勿凭索引自行猜测内容]");
     for (const l of lessons) {
@@ -427,8 +432,9 @@ export default function (pi: ExtensionAPI) {
           const res = settleFact(c.content, c.tags ?? null, sessionSlug, c.action, c.supersedes);
           if (res.status !== "rejected") summary.push(`${res.status}:${res.id ?? ""}`);
         }
-        if (r.outcome) updateDiaryOutcome(`T${t.id}`, r.outcome);
-        if (summary.length || r.outcome) notifyUI(`T${t.id} 沉淀: ${summary.join(" ") || "仅流水"}${r.outcome ? ` — ${r.outcome}` : ""}`);
+      if (r.outcome) updateDiaryOutcome(`T${t.id}`, r.outcome);
+      if (summary.length || r.outcome) notifyUI(`T${t.id} 沉淀: ${summary.join(" ") || "仅流水"}${r.outcome ? ` — ${r.outcome}` : ""}`);
+      await maybeAutoConsolidate(sessionSlug); // M11: 归档沉淀后顺手检查梳理闸门(到期才拨号)
       } catch { /* 沉淀失败不阻断归档; 宁缺勿乱 */ }
     })();
   };

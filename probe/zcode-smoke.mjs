@@ -107,6 +107,28 @@ ok(/\[(教训提示|苗头警示)/.test(flush?.hookSpecificOutput?.additionalCon
 hook("session-start.mjs", { ...base(), source: "compact" });
 ok(stateFile().injected.length === 0, "compact: 清注入去重(允许重注入)");
 
+// 9.5 M11 装载段预算: 长 facts 溢出 → 尾行提示 + 最旧条被截
+for (let i = 0; i < 3; i++) DB.retainFact(`预算探针 ${i}: ${"戊".repeat(700)}`, null, SLUG, null);
+r = hook("session-start.mjs", base());
+ss = JSON.parse(r.out || "null");
+ok(/另有 \d+ 条更早记忆未装载, 需要时用 recall 查询/.test(ss?.hookSpecificOutput?.additionalContext ?? ""), "M11 预算: 溢出尾行提示出现");
+ok(!/冒烟事实/.test(ss?.hookSpecificOutput?.additionalContext ?? ""), "M11 预算: 旧条被截出装载段(排序在长探针之后)");
+
+// 9.6 M11 自动梳理(真实拨号): 造闸门条件 → maybeAutoConsolidate → consolidation_log 新行 + L0 流水
+{
+  const ADV = await import(`${ROOT}extension/advisor.ts`);
+  const fdb = DB.getFactsDb();
+  fdb.prepare("INSERT INTO consolidation_log(ts, scope, ops_json, model, stats_json) VALUES (?,?,?,?,?)")
+    .run(new Date(Date.now() - 2 * 86400_000).toISOString(), SLUG, "[]", "seed", "{}");
+  for (let i = 0; i < 8; i++) DB.retainFact(`梳理探针 ${i}: ${"己".repeat(30)}`, null, SLUG, null);
+  const logsBefore = fdb.prepare("SELECT COUNT(*) n FROM consolidation_log WHERE scope=?").get(SLUG).n;
+  await ADV.maybeAutoConsolidate(SLUG);
+  const logsAfter = fdb.prepare("SELECT COUNT(*) n FROM consolidation_log WHERE scope=?").get(SLUG).n;
+  ok(logsAfter === logsBefore + 1, `M11 自动梳理: 闸门到期触发拨号并落 log(${logsBefore}→${logsAfter})`);
+  const l0 = DB.getLessonsDb().prepare("SELECT id FROM reminder_log WHERE level='L0' AND kind='consolidate' AND project=? LIMIT 1").get(SLUG);
+  ok(l0 != null, "M11 自动梳理: 结果落 reminder_log L0 流水");
+}
+
 // ---- 10. mcp-server: 真 JSON-RPC over stdio ----
 const proc = spawn("node", [join(ROOT, "zcode-plugin", "mcp-server.mjs")], { cwd: PROJ, env: process.env });
 const replies = [];

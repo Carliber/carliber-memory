@@ -4,7 +4,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  listActiveLessons, listLessonsByStatus, getLesson, setLessonStatus, bumpLessonCounter,
+  listActiveLessons, listLessonsByStatus, getLesson, setLessonStatus, bumpLessonCounter, isLessonDormant,
   factsForLoad, searchFacts, searchLessons, resolveConflict, listConflicts, applyConsolidation,
   diarySince, stats, getFactsDb, now, writeFailureLog, insertLessonDraft, writeDiary, listReminders, feedbackRecent,
 } from "./db.ts";
@@ -43,7 +43,7 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
 
   // ---- /memory 命令族 ----
   pi.registerCommand("memory", {
-    description: "carliber-memory: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|log|noise|useful|stats",
+    description: "carliber-memory: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|dormancy|log|noise|useful|stats",
     handler: async (argsStr, ctx) => {
       const c = ctx as unknown as Ctx;
       const notify = (msg: string) => { if (c.hasUI) c.ui.notify(msg, "info"); };
@@ -152,9 +152,16 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
           notify(c ? `已标注本会话最近 ${c} 条为 ${cmd}` : "本会话无可标注的注入记录");
           break;
         }
+        case "dormancy": {
+          // M11: 当前休眠的教训(只裁装载索引; 行为命中/硬闸/advisor 照常, 记 failure 即苏醒)
+          const rows = listActiveLessons(slug).filter(isLessonDormant);
+          if (!rows.length) { notify("无休眠教训(判据: hit≥20 且零失败且 30 天无犯错; critical 永不休眠)"); break; }
+          notify(`休眠教训 ${rows.length} 条(已退出装载索引, 行为命中照常注入):\n${rows.map((l) => `- ${l.severity} ${l.id} ${l.title} [hit=${l.counters.hit} fail=${l.counters.failure} last_fail=${(l.last_failure_at ?? l.created_at).slice(0, 10)}]`).join("\n")}`);
+          break;
+        }
         case "stats":
         default: {
-          if (cmd && cmd !== "stats") { notify("用法: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|log [N] [all]|noise [N]|useful [N]|stats"); break; }
+          if (cmd && cmd !== "stats") { notify("用法: /memory facts|diary|lessons|lesson|search|approve|reject|resolve|consolidate|dormancy|log [N] [all]|noise [N]|useful [N]|stats"); break; }
           notify(JSON.stringify(stats(), null, 2));
           break;
         }
