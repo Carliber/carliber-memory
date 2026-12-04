@@ -226,6 +226,9 @@ export default function (pi: ExtensionAPI) {
     if (ledgerInfo && ledgerInfo.normalized > 0) {
       notifyUI(`carliber-memory: 台账归位 ${ledgerInfo.normalized} 条进行中任务转排队(每项目进行中仅 1 条)`);
     }
+    if (ledgerInfo && ledgerInfo.demoted.length > 0) {
+      notifyUI(`carliber-memory: 陈旧进行中自动降级排队: ${ledgerInfo.demoted.map((t) => `T${t.id}(停滞 ${t.days} 天)`).join(" · ")} — 已解锁排队接手, 请拍板 continue/cancel`);
+    }
     if (ledgerInfo && c.hasUI) TL.refreshWidget(c.ui.setWidget);
   });
 
@@ -374,14 +377,14 @@ export default function (pi: ExtensionAPI) {
     name: "task",
     label: "Task Ledger",
     description:
-      "项目任务台账(跨会话持久; 任务属于项目, 不随会话绑定)。每项目进行中最多 1 个, 其余排队。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when) 新建并分诊, when 必填: now=立刻做(成为进行中并由本会话接手, 原进行中任务带进度回排队) | later=排队; 分诊口径: 用户要求插队/紧急/先做这个→now, 其余→later, 拿不准→later 并说明 | continue(id) 本会话接手(进行中任务直接接手; 排队任务仅在项目无进行中时接手并启动) — 未接手不能划步 | step(id,n) 划掉第 n 步 | update(id,title,goal) | done(id) 完成归档(须进行中且步骤全划完) | cancel(id) 作废未归档任务(留档) | list",
+      "项目任务台账(跨会话持久; 任务属于项目, 不随会话绑定)。每项目进行中最多 1 个, 其余排队。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when) 新建并分诊, when 必填: now=立刻做(成为进行中并由本会话接手, 原进行中任务带进度回排队) | later=排队; 分诊口径: 用户要求插队/紧急/先做这个→now, 其余→later, 拿不准→later 并说明 | continue(id) 本会话接手(进行中任务直接接手; 排队任务仅在项目无进行中时接手并启动) — 未接手不能划步 | step(id,n) 划掉第 n 步 | update(id,title,goal) | done(id) 完成归档(须进行中且步骤全划完) | cancel(id 或 id 数组) 作废未归档任务(留档, 可批量清陈账) | list",
     parameters: Type.Object({
       action: StringEnum(["add", "continue", "step", "update", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),
       goal: Type.Optional(Type.String({ description: "add/update: 目标/完成标准" })),
       steps: Type.Optional(Type.Array(Type.String(), { description: "add: 步骤清单,一次性拆到原子(不可再拆的小步)" })),
       when: Type.Optional(StringEnum(["now", "later"] as const, { description: "add 必填: now=立刻做(成为进行中, 原进行中带进度回排队) | later=排队" })),
-      id: Type.Optional(Type.Number({ description: "任务 ID(T 后的数字)" })),
+      id: Type.Optional(Type.Union([Type.Number(), Type.Array(Type.Number())], { description: "任务 ID(T 后的数字); cancel 可传数组批量作废, 其余动作仅单个" })),
       stepDone: Type.Optional(Type.Number({ description: "step: 划掉第 N 步" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

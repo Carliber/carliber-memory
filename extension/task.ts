@@ -84,6 +84,32 @@ export function sessionCurrentTasks(key: string): number[] {
 
 const RANK = "CASE status WHEN 'active' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END";
 
+/** 最后活动时间: 顶替/划步/continue 都会 touch updated_at; 旧数据无则退 created_at */
+const lastActiveTs = (t: TaskRow): number => Date.parse(t.updated_at ?? t.created_at) || Date.parse(t.created_at);
+const ageDays = (t: TaskRow): number => Math.max(0, Math.floor((Date.now() - lastActiveTs(t)) / 86400_000));
+
+/** 标题相似度(取代警告用): 归一化去标点 → 包含(≥4字) 或 bigram Dice ≥ 0.5 */
+const normTitle = (s: string): string => s.toLowerCase().replace(/[\s（）()【】\[\]·•:：,，.。;；!！?？\-_/\\'"「」《》<>|~]/g, "");
+function bigrams(s: string): Set<string> {
+  const out = new Set<string>();
+  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+  return out;
+}
+function titleSimilar(a: string, b: string): boolean {
+  const na = normTitle(a), nb = normTitle(b);
+  if (na.length >= 4 && nb.length >= 4 && (na.includes(nb) || nb.includes(na))) return true;
+  const ba = bigrams(na), bb = bigrams(nb);
+  if (!ba.size || !bb.size) return false;
+  let hit = 0;
+  for (const g of ba) if (bb.has(g)) hit++;
+  return (2 * hit) / (ba.size + bb.size) >= 0.5;
+}
+/** 与新标题疑似重叠的未归档任务(取代提示; 纯提示不自动动) */
+function similarTasks(pid: number, title: string, excludeId: number): TaskRow[] {
+  const rows = getTasksDb().prepare("SELECT * FROM tasks WHERE project_id = ? AND status IN ('active','queued')").all(pid) as unknown as TaskRow[];
+  return rows.filter((t) => t.id !== excludeId && titleSimilar(t.title, title)).slice(0, 3);
+}
+
 /** 未归档任务(进行中在前, 排队按创建序); all=再加归档的(done/cancelled, 新的在前) */
 export function listTasks(pid: number, all = false): TaskRow[] {
   const sql = all
@@ -142,7 +168,27 @@ export function openLedger(cwd: string, key: string): void {
   for (const id of sessionCurrentTasks(key)) curTaskIds.add(id);
 }
 
-export function initTaskLedger(cwd: string, getSessionFile: () => string | null): { settled: number; resumed: number; normalized: number } | null {
+/** 陈旧进行中自动降级(防积压 B, 2026-12-05): active 且 ACTIVE_STALE_DAYS 天无活动(无 step/continue/update, 也无任何会话近期接手), 且非本会话接手的 → 转排队。
+ *  不动 updated_at — 保留年龄证据, 降级后立即进注入段陈旧分诊清单; 返回降级明细供 notify */
+export function demoteStaleActive(pid: number, excludeIds: Set<number>): { id: number; title: string; days: number }[] {
+  const d = getTasksDb();
+  const cutoff = new Date(Date.now() - ACTIVE_STALE_DAYS * 86400_000).toISOString();
+  const rows = d.prepare(
+    `SELECT * FROM tasks WHERE project_id = ? AND status = 'active'
+       AND coalesce(updated_at, created_at) < ?
+       AND id NOT IN (SELECT task_id FROM task_sessions WHERE joined_at > ?)`
+  ).all(pid, cutoff, cutoff) as unknown as TaskRow[];
+  const out: { id: number; title: string; days: number }[] = [];
+  for (const t of rows) {
+    if (excludeIds.has(t.id)) continue; // 本会话恢复接手的不降(刚 resume, 可能正要做)
+    d.prepare("UPDATE tasks SET status = 'queued' WHERE id = ?").run(t.id);
+    curTaskIds.delete(t.id);
+    out.push({ id: t.id, title: t.title, days: ageDays(t) });
+  }
+  return out;
+}
+
+export function initTaskLedger(cwd: string, getSessionFile: () => string | null): { settled: number; resumed: number; normalized: number; demoted: { id: number; title: string; days: number }[] } | null {
   const file = getSessionFile();
   if (!file) return null; // ephemeral(pi -p --no-session)不记账
   const key = basename(file).replace(/\.jsonl$/, "");
@@ -150,7 +196,8 @@ export function initTaskLedger(cwd: string, getSessionFile: () => string | null)
   openSession(key);
   const settled = settleStaleSessions(key);
   const normalized = normalizeProjects();
-  return { settled: settled.length, resumed: curTaskIds.size, normalized };
+  const demoted = demoteStaleActive(projectId!, new Set(curTaskIds));
+  return { settled: settled.length, resumed: curTaskIds.size, normalized, demoted };
 }
 
 export function shutdownSettle(getSessionFile: () => string | null): void {
@@ -165,6 +212,10 @@ export function shutdownSettle(getSessionFile: () => string | null): void {
 const HOWTO = "要做先 task continue <id> 接手(未接手只能看不能划步); 新工作先分诊: task add(when=now 立刻做·原进行中带进度回排队 | when=later 排队)";
 /** 排队超过此天数未动的, 系统提示段只计数不列标题(长期积压每会话刷存在感, 也曾诱发 advisor 漂移误判) */
 const QUEUED_STALE_DAYS = 7;
+/** 排队超过此天数未动的, 注入段强制分诊行(continue/cancel/保留) — 防积压(2026-12-05) */
+const QUEUED_TRIAGE_DAYS = 14;
+/** 进行中停滞此天数(无 step/continue/接手活动) → 开账自动降级排队, 解锁排队接手(2026-12-05) */
+const ACTIVE_STALE_DAYS = 7;
 
 /** 系统提示段: 项目级信息 — 未接手只见进行中一行摘要, 接手后才给自己的清单 */
 export function taskLedgerSection(): string | undefined {
@@ -185,10 +236,16 @@ export function taskLedgerSection(): string | undefined {
     lines.push("▣ 进行中: 无");
   }
   if (queued.length) {
-    const fresh = queued.filter((t) => Date.now() - Date.parse(t.created_at) < QUEUED_STALE_DAYS * 86400_000);
+    const fresh = queued.filter((t) => Date.now() - lastActiveTs(t) < QUEUED_STALE_DAYS * 86400_000);
     const parts = fresh.map((t) => `T${t.id} ${t.title.slice(0, 40)}`);
     if (parts.length < queued.length) parts.push(`另 ${queued.length - parts.length} 条排队超过 ${QUEUED_STALE_DAYS} 天未动(/tasks 可查)`);
     lines.push(`▦ 排队 ${queued.length}(按创建序): ${parts.join(" · ")}`);
+    const stale = queued.filter((t) => ageDays(t) >= QUEUED_TRIAGE_DAYS);
+    if (stale.length) {
+      const shown = stale.slice(0, 5).map((t) => `T${t.id}「${t.title.slice(0, 20)}」${ageDays(t)}天`);
+      const more = stale.length > 5 ? ` 等 ${stale.length} 条` : "";
+      lines.push(`⚠ 陈旧待拍板(超 ${QUEUED_TRIAGE_DAYS} 天未动): ${shown.join(" · ")}${more} — 请拍板: continue 接手 / cancel 作废 / 不动保留`);
+    }
   }
   return `<task-ledger 项目任务 — 进行中最多 1 个; 任务归项目, 不随会话绑定>\n${lines.join("\n")}\n${HOWTO}`;
 }
@@ -228,7 +285,7 @@ export function sessionTaskContext(): { lines: string[]; queued: number } {
 }
 
 // ---------- task 工具动作(归档时回调 onArchived → 沉淀拨号+diary 由 index.ts 接管) ----------
-type TaskParams = { action: string; title?: string; goal?: string; steps?: string[]; id?: number; stepDone?: number; when?: string };
+type TaskParams = { action: string; title?: string; goal?: string; steps?: string[]; id?: number | number[]; stepDone?: number; when?: string };
 
 const noTask = (id?: number) => `Error: T${id} 不存在或不属于当前项目`;
 
@@ -257,7 +314,7 @@ function actAdd(p: TaskParams, pid: number, key: string): string {
   let id = 0;
   try {
     prev = immediate ? currentTask(pid) : undefined;
-    if (prev) d.prepare("UPDATE tasks SET status = 'queued' WHERE id = ?").run(prev.id);
+    if (prev) d.prepare("UPDATE tasks SET status = 'queued', updated_at = ? WHERE id = ?").run(now(), prev.id); // touch: 顶替=一次分诊决策, 年龄从顶替重计
     id = addTask(pid, p.title, p.goal ?? null, key, steps, immediate ? "active" : "queued");
     if (immediate) joinTask(id, key);
     d.exec("COMMIT");
@@ -266,7 +323,9 @@ function actAdd(p: TaskParams, pid: number, key: string): string {
     throw e;
   }
   if (immediate) curTaskIds.add(id);
-  return `已创建 T${id}: ${p.title} (${steps.length} 步) — ${immediate ? `进行中, 本会话已接手${prev ? `; T${prev.id} 带进度回排队` : ""}` : "排队"}`;
+  const sim = similarTasks(pid, p.title, id); // 取代警告(C): 纯提示不自动动
+  const warn = sim.length ? `\n⚠ 疑似与既有任务重叠: ${sim.map((t) => `T${t.id}「${t.title.slice(0, 24)}」`).join(" · ")} — 若属取代关系请 task cancel 旧的; 并存则忽略` : "";
+  return `已创建 T${id}: ${p.title} (${steps.length} 步) — ${immediate ? `进行中, 本会话已接手${prev ? `; T${prev.id} 带进度回排队` : ""}` : "排队"}${warn}`;
 }
 
 function actContinue(p: TaskParams, pid: number, key: string): string {
@@ -317,12 +376,17 @@ function actDone(p: TaskParams, pid: number, onArchived?: (t: TaskRow) => void):
 }
 
 function actCancel(p: TaskParams, pid: number): string {
-  const t = findTask(p.id, pid);
-  if (!t) return noTask(p.id);
-  if (t.status === "done" || t.status === "cancelled") return `Error: T${t.id} 已归档(${t.status})`;
-  getTasksDb().prepare("UPDATE tasks SET status = 'cancelled', done_at = ?, updated_at = ? WHERE id = ?").run(now(), now(), t.id);
-  curTaskIds.delete(t.id);
-  return `T${t.id}「${t.title}」已作废(留档)`;
+  const ids = Array.isArray(p.id) ? p.id : [p.id]; // 批量作废(D): 陈账一次性清
+  const out: string[] = [];
+  for (const id of ids) {
+    const t = findTask(id, pid);
+    if (!t) { out.push(noTask(id)); continue; }
+    if (t.status === "done" || t.status === "cancelled") { out.push(`Error: T${t.id} 已归档(${t.status})`); continue; }
+    getTasksDb().prepare("UPDATE tasks SET status = 'cancelled', done_at = ?, updated_at = ? WHERE id = ?").run(now(), now(), t.id);
+    curTaskIds.delete(t.id);
+    out.push(`T${t.id}「${t.title}」已作废(留档)`);
+  }
+  return out.join("\n");
 }
 
 function actList(pid: number): string {
@@ -339,6 +403,7 @@ function actList(pid: number): string {
 
 export function executeTaskAction(params: TaskParams, refresh: () => void, onArchived?: (t: TaskRow) => void): string {
   if (projectId == null || sessionKey == null) return "Error: 台账未初始化(ephemeral 会话)";
+  if (Array.isArray(params.id) && params.action !== "cancel") return "Error: 该动作只支持单个 id(批量仅 cancel)";
   const pid = projectId, key = sessionKey;
   let text: string;
   switch (params.action) {
@@ -364,7 +429,8 @@ export function fmtTasks(all: boolean): string {
   return rows
     .map((t) => {
       const steps = parseSteps(t.steps);
-      const head = `${MARK[t.status as keyof typeof MARK] ?? "·"} T${t.id} ${t.title}${t.goal ? `\n    目标: ${t.goal}` : ""}`;
+      const age = t.status === "active" || t.status === "queued" ? ` (${ageDays(t)}d 未动)` : "";
+      const head = `${MARK[t.status as keyof typeof MARK] ?? "·"} T${t.id} ${t.title}${age}${t.goal ? `\n    目标: ${t.goal}` : ""}`;
       return head + (steps.length ? "\n" + fmt(steps) : "");
     })
     .join("\n");

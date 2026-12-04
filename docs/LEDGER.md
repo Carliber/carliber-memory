@@ -2,6 +2,14 @@
 
 > Agent 认知存储 pi 扩展: 教训/事实/任务三库 + 读写管线。设计文档=[DESIGN.md](../DESIGN.md)
 
+## 2026-12-05
+
+### M12 任务台账防积压四件(T193, 排队堆积根治)
+- 需求: 用户反馈“之前堆积很多排队任务”; 真库实证 9 条 cancelled 里 6 条是 12-04 手工批量作废的陈账(建→废 1~16 天), done 任务平均 2 小时完成——积的不是慢, 是永不消化; 根因四条: 排队无老化出口(7 天只藏标题不促决策)/active 卡死阻塞 continue/顶替取代无痕(T190 死于 T191 取代零提示)/清理只能单条 cancel
+- 改动(内核 task.ts + 三宿主接线): 陈旧度统一 `coalesce(updated_at, created_at)`(顶替补 touch) / ①分诊行: 排队超 14 天未动 → 台账段强制分诊行(列 id+标题+天数, 拍板 continue/cancel/保留) / ②自动降级: active 停滞 7 天无活动(无 step/continue/update/近期接手, 本会话恢复接手除外) → 开账 demoteStaleActive 转排队(不动 updated_at 保留年龄证据→立即进分诊行, 解锁排队接手) + pi notify / ③取代警告: add 时同项目未归档任务标题归一化(去标点)后包含(≥4字)或 bigram Dice≥0.5 → 返回文本附重叠提示, 纯提示不自动动 / ④批量+年龄: /tasks 与 task list 显 `(Nd 未动)`, cancel 支持 id 数组(其余动作仍单 id); pi index.ts+DSH tools.js+ZCode mcp-server.mjs 三处 schema 同步 id Union/anyOf
+- 验证: test.mjs 101/101(+8: 分诊行/降级+解锁/取代警告 bigram+包含两路径/批量 cancel/数组拒绝/年龄); zcode-smoke 28/28 无回归(含 mcp task add/list 真调用); dsh-smoke 11/11 无回归; pi -p 真实工具调用(action=list 走新 schema)返回正常; 真库只读核注入段文案(T193 进行中行+无排队无分诊行)+ /tasks 年龄; 明细 docs/verification.md §M12
+- 过程纠错: 首轮直接在 ~/.pi/agent/extensions 路径下编辑, 用户纠正“应该改项目”——实际 symlink 同文件无半写事故, 但流程纪律已改为一律走项目真源路径
+
 ## 2026-12-01(晚)
 
 ### M11 记忆系统优化三件套(T158, 文献对标驱动)

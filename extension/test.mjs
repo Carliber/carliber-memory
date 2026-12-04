@@ -12,7 +12,7 @@ import {
 } from "./db.ts";
 import { applyAdvisorResult, dropDuplicateHits, sanitizeNotes } from "./advisor.ts";
 import { noteToolStart, resetDetector, turnHits, hitTriggers, taskLedgerNagDue, isAnalysisPrompt, snapshotDetector, restoreDetector, matchDetail, setLastPrompt } from "./detector.ts";
-import { openLedger, executeTaskAction, getTasksDb, getTask, normalizeProjects, taskLedgerSection, fmtTasks, refreshWidget, sessionHasTask, sessionTaskContext } from "./task.ts";
+import { openLedger, executeTaskAction, getTasksDb, getTask, normalizeProjects, taskLedgerSection, fmtTasks, refreshWidget, sessionHasTask, sessionTaskContext, demoteStaleActive } from "./task.ts";
 
 let failed = 0;
 const ok = (cond, name) => {
@@ -247,9 +247,36 @@ ok(tctx.lines.length === 1 && tctx.lines[0].startsWith(`T${id5} `) && tctx.queue
 openLedger(`/tmp/${SC}`, "s7");
 tctx = sessionTaskContext();
 ok(tctx.lines.length === 0 && tctx.queued === 2, "advisor 任务口径: 未接手会话 → 空清单");
-d.prepare("UPDATE tasks SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 10 * 86400_000).toISOString(), id1);
+d.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(new Date(Date.now() - 10 * 86400_000).toISOString(), new Date(Date.now() - 10 * 86400_000).toISOString(), id1);
 const secStale = taskLedgerSection();
 ok(/排队 2/.test(secStale) && /另 1 条排队超过 7 天/.test(secStale) && !secStale.includes(`T${id1} `), "task-ledger 段: 排队超 7 天的只计数不列标题");
+
+// ---- 2026-12-05: 防积压四件(A 分诊行 / B 陈旧降级 / C 取代警告 / D 批量+年龄) ----
+// A: 排队超 14 天未动 → 注入段强制分诊行(列 id+标题+天数, 提示拍板)
+d.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(new Date(Date.now() - 16 * 86400_000).toISOString(), new Date(Date.now() - 16 * 86400_000).toISOString(), id1);
+const secTri = taskLedgerSection();
+ok(/⚠ 陈旧待拍板/.test(secTri) && secTri.includes(`T${id1}`) && /16天/.test(secTri) && /continue 接手/.test(secTri), "A: 排队超 14 天未动 → 强制分诊行(拍板 continue/cancel/保留)");
+// B: active 停滞 7 天(无 step/continue/接手活动) → 新会话开账自动降级排队
+openLedger(`/tmp/${SC}`, "s8");
+const idB = idOf(run({ action: "add", title: "陈旧进行中探测", steps: ["x"], when: "now" }));
+const bd = new Date(Date.now() - 8 * 86400_000).toISOString();
+d.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(bd, bd, idB);
+d.prepare("UPDATE task_sessions SET joined_at = ? WHERE task_id = ?").run(bd, idB);
+const demoted = demoteStaleActive(testPid, new Set());
+ok(demoted.length === 1 && demoted[0].id === idB && demoted[0].days === 8 && stOf(idB) === "queued" && actCount() === 0, "B: 陈旧进行中(7天无活动) → 自动降级排队, 接手位解锁");
+ok(/启动/.test(run({ action: "continue", id: id1 })) && stOf(id1) === "active", "B: 降级后排队任务可接手启动(不再被死 active 挡)");
+// C: add 相似标题 → 取代警告(纯提示, 旧行不动)
+const idC1 = idOf(run({ action: "add", title: "月度职工数据分析对比检查", steps: ["x"], when: "now" }));
+const resSim = run({ action: "add", title: "月度职工数据分析对比重设计", steps: ["x"], when: "later" });
+ok(/⚠ 疑似与既有任务重叠/.test(resSim) && resSim.includes(`T${idC1}`), "C: bigram Dice 相似 → 取代警告");
+const resCon = run({ action: "add", title: "月度职工数据分析对比检查(补充)", steps: ["x"], when: "later" });
+ok(/⚠ 疑似与既有任务重叠/.test(resCon) && resCon.includes(`T${idC1}`), "C: 标题包含(≥4字归一化) → 取代警告");
+// D: cancel 批量 + /tasks 显年龄
+const idD1 = idOf(run({ action: "add", title: "批量作废一号", steps: ["x"], when: "later" }));
+const idD2 = idOf(run({ action: "add", title: "批量作废二号", steps: ["x"], when: "later" }));
+ok(/已作废/.test(run({ action: "cancel", id: [idD1, idD2] })) && stOf(idD1) === "cancelled" && stOf(idD2) === "cancelled", "D: cancel 传 id 数组批量作废");
+ok(/只支持单个/.test(run({ action: "continue", id: [idD1] })), "D: 非 cancel 动作拒绝数组 id");
+ok(/\(\d+d 未动\)/.test(fmtTasks(false)), "D: /tasks 未归档任务带未动天数");
 cleanTasks();
 
 // ---- 2026-11-30: 注入与拨号日志 ----

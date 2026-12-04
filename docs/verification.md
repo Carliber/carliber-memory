@@ -129,3 +129,18 @@
   - zcode-smoke 28/28(+4): 3 条 700 字探针→装载段出现尾行+开场的"冒烟事实"被截出(排序在长探针后, 演示预算真实生效); 造旧 consolidation_log+8 新增→maybeAutoConsolidate **真实拨号** consolidation_log 1→2+reminder_log L0 consolidate 流水
   - dsh-smoke 11/11 复跑(临时副本)无回归
 - 未验(需日常使用观察): 休眠名单实际收紧效果(预期首批: edit-before-read 195/0、ls-head-false-absence 82/0、consecutive-edit 73/0 等规则覆盖型教训退出索引, M8 名单)/自动梳理首触发时机(本项目 active facts 当前 <12, 等 settle 攒到阈值)/装载段 token 实际降幅(本会话 ~2500 → 预期 <1600+diary+索引)
+
+## M12 任务台账防积压四件验证结论(2026-12-05)
+
+- 起因: 用户反馈排队任务堆积。真库实证(tasks.db): done 176 条平均 2 小时完成, cancelled 9 条里 6 条为 12-04 手工批量作废的 zhpt-ju 陈账(74/77/123/126/127/184, 建→废 1~16 天), 另 T190 被 T191 取代成死账; 根因=排队无老化出口/active 卡死挡 continue/顶替取代无痕/cancel 单条
+- 设计决策:
+  - 陈旧度锚点 `coalesce(updated_at, created_at)`: 顶替(回排队)/step/continue/update 均 touch updated_at——反复延期的任务不永久陈旧; 降级**不** touch(保留年龄证据, 降级即进分诊行)
+  - 阈值: 排队分诊 14 天(QUEUED_TRIAGE_DAYS, 与既有 7 天藏标题分层: 7 天降噪/14 天促决策); active 自动降级 7 天(ACTIVE_STALE_DAYS), 判据=无 step/continue/update 且无任何会话近 7 天接手(task_sessions.joined_at), 本会话恢复接手(curTaskIds)豁免——刚 resume 可能正要做
+  - 取代警告纯提示不自动 cancel(守删除守卫): 归一化(小写+去标点)后包含(≥4 字防短题误撞)或 bigram Dice≥0.5, 命中附"Txxx「标题」— 若属取代关系请 cancel 旧的"
+  - 批量 cancel 仅 cancel 放开数组(其余动作继续单 id, executeTaskAction 统一拒绝); 三宿主 schema 同步: pi typebox Union / DSH+ZCode JSON Schema anyOf
+- 验证:
+  - test.mjs 101/101(+8): A 分诊行(⚠ 行含 T+id+天数+拍板提示) / B 降级(8 天前 active+joined_at 背景化 → demoteStaleActive 返回 [{id,days:8}] 且转 queued; 降级后排队任务 continue 启动成功) / C 取代警告两条路径(bigram Dice: 月度职工数据分析对比检查 vs 重设计; 包含: 检查 vs 检查(补充)) / D 批量 cancel 传 [id1,id2] 双作废 + 非 cancel 动作数组拒绝 + fmtTasks 含 "(Nd 未动)"
+  - 既有断言修正 1 处: "排队超 7 天只计数" 造数原只回写 created_at, 现同时回写 updated_at(陈旧度口径改为最后活动时间, 语义不变)
+  - zcode-smoke 28/28(含 mcp tools/call task add/list 真调用, anyOf schema 过 MCP 协议); dsh-smoke 11/11; pi -p 真实工具调用(新 Union schema)返回"无进行中/排队任务"正常
+  - 真库只读(openLedger+taskLedgerSection, zhpt-ju): 进行中行正常无排队→无分诊行, fmtTasks "(0d 未动)" 年龄正确
+- 未验(需日常观察): flai T122(11-24 起 active, 停滞 10 天)下次 flai 会话开账应触发自动降级+notify——首次跨项目实证点; 分诊行对实际积压消化的转化率

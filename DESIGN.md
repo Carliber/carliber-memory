@@ -79,7 +79,8 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 ```
 
 **tasks.db**(M5): task 三层关系(projects/tasks/steps)与 settle 账务字段原表结构平移。
-**M7 任务模型(2026-11-25)**: 任务属于项目、不随会话绑定; `status` = `active`(进行中, 每项目 ≤1) / `queued`(排队, 按创建序) / `done` / `cancelled`, 表结构不变。新任务 `add` 时分诊: `when=now` → 成为进行中并由创建会话接手, 原进行中带进度回排队; `when=later` → 排队。会话须 `continue` 接手才能 `step`; 排队任务仅在项目无进行中时可接手启动。开账时 `normalizeProjects()` 把遗留的多条进行中归位(每项目最近更新的留, 其余转排队, 幂等)。
+**M7 任务模型(2026-11-25)**: 任务属于项目、不随会话绑定; `status` = `active`(进行中, 每项目 ≤1) / `queued`(排队, 按创建序) / `done` / `cancelled`, 表结构不变。新任务 `add` 时分诊: `when=now` → 成为进行中并由创建会话接手, 原进行中带进度回排队(顶替时 touch `updated_at`, 年龄从顶替重计); `when=later` → 排队。会话须 `continue` 接手才能 `step`; 排队任务仅在项目无进行中时可接手启动。开账时 `normalizeProjects()` 把遗留的多条进行中归位(每项目最近更新的留, 其余转排队, 幂等)。
+**M12 防积压四件(2026-12-05)**: 陈旧度统一以 `coalesce(updated_at, created_at)` 计(顶替/划步/continue 均 touch)。① 排队超 14 天未动 → 台账段强制分诊行(列 id+标题+天数, 拍板 continue/cancel/保留); ② active 停滞 7 天无活动(无 step/continue/update, 也无任何会话近期接手, 本会话恢复接手除外) → 开账 `demoteStaleActive()` 自动降级排队(不动 `updated_at`, 保留年龄证据→立即进分诊行; 解锁排队接手); ③ `add` 相似取代警告(同项目未归档任务标题归一化后包含(≥4字)或 bigram Dice≥0.5 → 返回文本附重叠提示, 纯提示不自动动); ④ `/tasks` 未归档任务显 `(Nd 未动)` 年龄, `cancel` 支持 id 数组批量作废(其余动作仍单 id)。
 **M5 前**: 真源在 carliber-task 的库, 读管线生命周期段**直读原库实时投影**(不物化、无同步), 教训/知识两库均不存 task 行。
 
 ## 2. 读管线(每次注入必经)
@@ -90,7 +91,7 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
   ├ 1.检索  规则段: lesson.detector 命中(tool_call 前, 确定性, 拦截级) —— lessons.db
   │         项目记忆段: 开场拼段 = 当前项目 facts 装载 + 本项目近 3 天 diary —— facts.db
   │                   (每轮动态推送 = M6 激进项, 默认不开)
-  │         生命周期段: 项目进行中 1 条 + 排队清单(未接手会话只见一行摘要, 接手后才见清单), scope 命中过滤 —— 直读 task 真源
+  │         生命周期段: 项目进行中 1 条 + 排队清单(未接手会话只见一行摘要, 接手后才见清单), scope 命中过滤; 排队超 14 天未动加强制分诊行 —— 直读 task 真源
   │
   ├ 2.仲裁  优先级: L6硬闸 > L5制止 > L4纠偏 > L3苗头 > L2提示 > L1召回 > 任务段
   │         预算: L6∞ | L4/L5不限次(同事项冷却) | L3≤2 | L2≤3 | L1≤5 | 每轮总注入≤2段(nextTurn 部分)
@@ -216,7 +217,7 @@ lessons.db 两张流水表, 每条注入/每次拨号各落一行(纯本地, 零
 ## 6. 命令与工具
 
 工具:
-- `task` — M5 前由 carliber-task 扩展注册(本扩展不注册, 避免同名冲突), M5 接管; M7 动作: add(title,goal,steps,when) 分诊 / continue(id) 接手 / step(id,n) 仅限本会话接手的进行中任务 / update / done / cancel(id) 作废留档 / list
+- `task` — M5 前由 carliber-task 扩展注册(本扩展不注册, 避免同名冲突), M5 接管; M7 动作: add(title,goal,steps,when) 分诊 / continue(id) 接手 / step(id,n) 仅限本会话接手的进行中任务 / update / done / cancel(id 或 id 数组) 作废留档(可批量清陈账) / list; M12: add 附相似取代警告, 排队陈旧入强制分诊行
 - `retain` / `recall` / `forget` — facts.db 直写/查/删(fact 免审, retain 本地子串去重)
 - `resolve` — conflict 裁决
 
