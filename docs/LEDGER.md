@@ -2,6 +2,17 @@
 
 > Agent 认知存储 pi 扩展: 教训/事实/任务三库 + 读写管线。设计文档=[DESIGN.md](../DESIGN.md)
 
+## 2026-12-07
+
+### M13 项目→任务两层架构 + 自动归类 + 日记重做(T213, 用户驱动重设计)
+- 需求: 用户指出三病: ①项目身份用 cwd 推导是错的(`basename(cwd)` 造出 46 个"项目", `~` 挂 42 条成第二大项目, 13 条 Windows 路径壳 + 20 个子目录碎片) ②会话不该从属项目, 应项目直接关联任务、任务记哪些会话做过, 一个会话可做多项目 ③日记不该只在任务归档时记, 干活就记但不要每轮一条, 可改; 另: 工作项目要记工作日志喂周报月报; 时间经常错(UTC Z 在 00:00–08:00 CST 窗口读成前一天)
+- 设计: [docs/DESIGN-T213-two-layer.md](DESIGN-T213-two-layer.md) 四项拍板: tongxl 42 条 classify 自动分拣低置信挂 NULL / 删 Windows 壳 / diary 加 minutes / 时间三道修法
+- 改动(内核 + pi 宿主层): **新建 classify.ts**(~150 行纯函数: 显式→paths 前缀/git 根名→name/aliases 完整出现+description 召回率, CONFIRM 0.6/FLOOR 0.35) / **task.ts** 大改: migrateProjects 幂等迁移(projects 加 aliases/description/paths/kind; tasks.project_id 可空重建表; sessions.project_id 可空重建+加 cwd 列; FK 关+legacy_alter_table+孤儿自检), 去 projectId 单例语义(defaultProjectFor 只作默认不作键, 不再 ensureProject 建壳), actAdd 调 classify, 全局 id 寻址, +actMove/+upsertProject/+listProjects/+diaryAction, 注入段/widget/sessionTaskContext 跨项目, localDate/localTime(Asia/Shanghai) / **db.ts** diary 段重做: ensureDiaryColumns 幂等加列+回填 local_date, writeDiaryEntry(同 task_id 或同会话 30min 同项目标题相似→合并), updateDiary/mergeDiary/diaryRecent(按 local_date), 旧 writeDiary/diarySince 保留为兼容壳 / **index.ts**: sessionSlug 只给 facts/lessons 用, diary 工具改 action 四件, 开场段 diary 按本地日分组 / **commands.ts**: +/memory project add|list|rm, +/memory worklog(只含 kind=work), /memory diary 重写 add/edit/merge/list / **test.mjs** +14(classify 11 含两条回归 + diary 合并 3) / 新建 e2e-t213.mjs(37 项假 pi 桩跑全链路) migrate-preview.mjs(只读预览) migrate-apply.mjs(幂等数据迁移) diary-dedup.mjs(旧双条并条)
+- 测出并修的 bug: ①描述归类用 dice 短标题 vs 长描述被稀释永远 0.10 → 改召回率 ②git 根被塞进每个项目候选, 排前的项目以 1.0 抢走所有子目录任务 → root 只走"根名==项目名" ③`task add project=未注册` 静默落无项目 → 拒绝 ④ensureDiaryColumns 列名索引数错 [2]→[5] 导致二次跑重复加列
+- 真库迁移: 备份 backups/T213-apply-20261207-105120(三库快照) → migrate-apply: 项目 46→12(7 work+5 personal, 全带 kind/aliases/description/paths), 删 13 Windows 壳+tongxl+work 本体, tongxl 42 条归 16/NULL 26, diary 165 条回填 project_id; 自检 211 任务 0 孤儿 0 FK 违规, 幂等重跑无副作用; T25 错分(预览抽查发现) move 到 HmisRtk; diary-dedup 23 条旧双条并入(排除 2 组非同事件), 184→161 条
+- 验证: test.mjs 115/115 两遍幂等; e2e-t213.mjs 37/37(项目注册/自动归类 4 路径/move/跨项目 list/同会话接手 2 项目/diary 合并·update·merge·list/三个 /memory 子命令/worklog 过滤+工时/rm 守卫); **zcode-smoke ALL PASS**(修两处: openLedger 无默认项目时 projectSlug 退回 basename(cwd) 给 facts/lessons scope, 否则 detector 装不到宿主按 cwd 名插的教训; smoke 的 task list 正则随跨项目分组格式改); dsh-smoke ALL PASS; /reload 后真库只读核: 默认项目 null, 注入段 3 进行中分属 3 项目, /memory project list 12 条, worklog 按本地日×项目分组; 明细 docs/verification.md §M13
+- 已知未做: dsh/zcode 宿主侧 diary 仍走旧 scope(宿主无 cwd→项目解析入口, 记收尾项); classify.bigrams 与 task.bigrams 同源 10 行未去重
+
 ## 2026-12-05
 
 ### M12 任务台账防积压四件(T193, 排队堆积根治)

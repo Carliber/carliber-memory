@@ -7,12 +7,13 @@
 import {
   settleFact, resolveConflict, retainFact, applyConsolidation, factsForLoad, factsForLoadBudgeted,
   isLessonDormant, consolidateDue,
-  getFactsDb, getLessonsDb, insertLessonDraft, getLesson, setLessonStatus, archiveFact, writeDiary, buildDetectorJson,
+  getFactsDb, getLessonsDb, insertLessonDraft, getLesson, setLessonStatus, archiveFact, writeDiary, writeDiaryEntry, buildDetectorJson,
   logReminder, listReminders, feedbackRecent, reminderStats,
 } from "./db.ts";
 import { applyAdvisorResult, dropDuplicateHits, sanitizeNotes } from "./advisor.ts";
 import { noteToolStart, resetDetector, turnHits, hitTriggers, taskLedgerNagDue, isAnalysisPrompt, snapshotDetector, restoreDetector, matchDetail, setLastPrompt } from "./detector.ts";
-import { openLedger, executeTaskAction, getTasksDb, getTask, normalizeProjects, taskLedgerSection, fmtTasks, refreshWidget, sessionHasTask, sessionTaskContext, demoteStaleActive } from "./task.ts";
+import { openLedger, executeTaskAction, getTasksDb, getTask, normalizeProjects, taskLedgerSection, fmtTasks, refreshWidget, sessionHasTask, sessionTaskContext, demoteStaleActive, upsertProject } from "./task.ts";
+import { classifyProject, resolveByName } from "./classify.ts";
 
 let failed = 0;
 const ok = (cond, name) => {
@@ -173,13 +174,16 @@ const stOf = (id) => getTask(id)?.status;
 const actCount = () => getTasksDb().prepare("SELECT COUNT(*) n FROM tasks WHERE status='active' AND project_id=(SELECT id FROM projects WHERE slug=?)").get(SC).n;
 
 openLedger(`/tmp/${SC}`, "s1");
+// T213: 项目不再由 cwd 自动建; 显式注册测试项目, add 时用 project= 显式归类
+upsertProject(SC, { kind: "misc" });
+const TP = { project: SC };
 ok(/when 必填/.test(run({ action: "add", title: "缺分诊" })), "add 缺 when → 拒绝(出现新任务必须分诊)");
-const id1 = idOf(run({ action: "add", title: "甲", steps: ["a1", "a2"], when: "later" }));
+const id1 = idOf(run({ action: "add", title: "甲", steps: ["a1", "a2"], when: "later", ...TP }));
 ok(stOf(id1) === "queued" && actCount() === 0, "add later → 排队, 项目无进行中");
-const id2 = idOf(run({ action: "add", title: "乙", steps: ["b1", "b2"], when: "now" }));
+const id2 = idOf(run({ action: "add", title: "乙", steps: ["b1", "b2"], when: "now", ...TP }));
 ok(stOf(id2) === "active" && actCount() === 1, "add now → 进行中(全项目仅 1 条)");
 ok(/b1/.test(run({ action: "step", id: id2, stepDone: 1 })), "add now 的创建会话已接手, 可划步");
-const id3 = idOf(run({ action: "add", title: "丙", steps: ["c1", "c2"], when: "now" }));
+const id3 = idOf(run({ action: "add", title: "丙", steps: ["c1", "c2"], when: "now", ...TP }));
 ok(stOf(id3) === "active" && actCount() === 1 && stOf(id2) === "queued", "再 add now → 新任务进行中, 原进行中回排队(仍只 1 条)");
 ok(JSON.parse(getTask(id2).steps)[0].done === true, "被顶替任务保留已划进度");
 ok(/排队中/.test(run({ action: "step", id: id2, stepDone: 2 })), "排队任务不能划步");
@@ -189,7 +193,7 @@ openLedger(`/tmp/${SC}`, "s2"); // 新会话: 未接手
 ok(/未接手/.test(run({ action: "step", id: id3, stepDone: 2 })), "未接手会话不能划步(显式接手)");
 ok(/已接手/.test(run({ action: "continue", id: id3 })), "continue 接手进行中任务");
 ok(/归档/.test(run({ action: "step", id: id3, stepDone: 2 })) && stOf(id3) === "done" && actCount() === 0, "划完全部步骤 → 自动归档");
-ok(!!getFactsDb().prepare("SELECT id FROM diary WHERE scope=? AND task_id=?").get(SC, `T${id3}`), "归档写 diary 流水");
+ok(!!getFactsDb().prepare("SELECT id FROM diary WHERE task_id=?").get(`T${id3}`), "归档写 diary 流水(project_id 归属, 不再靠 scope)");
 ok(/启动/.test(run({ action: "continue", id: id1 })) && stOf(id1) === "active", "无进行中时接手排队任务 → 启动为进行中");
 ok(/已有进行中/.test(run({ action: "continue", id: id2 })), "已有进行中时不能接手另一个排队任务");
 ok(/排队中/.test(run({ action: "done", id: id2 })), "排队任务不能直接归档");
@@ -199,7 +203,7 @@ ok(!lst.includes(`T${id2} `) && lst.includes(`T${id1} `), "list 不含已作废�
 
 openLedger(`/tmp/${SC}`, "s3"); // 未接手会话: 注入段只有摘要
 const secNo = taskLedgerSection();
-ok(/本会话未接手/.test(secNo) && !secNo.includes("[ ]"), "未接手会话: 注入段只给一行摘要, 不给清单");
+ok(/他项目进行中/.test(secNo) && !secNo.includes("[ ]"), "未接手会话: 注入段只给一行摘要, 不给清单");
 run({ action: "continue", id: id1 });
 const secYes = taskLedgerSection();
 ok(/本会话在做/.test(secYes) && secYes.includes("[ ] a2"), "接手后: 注入段给清单");
@@ -208,7 +212,7 @@ ok(/本会话在做/.test(secYes) && secYes.includes("[ ] a2"), "接手后: 注�
 const d = getTasksDb();
 const testPid = d.prepare("SELECT id FROM projects WHERE slug=?").get(SC).id; // 归位只传临时项目, 不动真实库
 d.prepare("UPDATE tasks SET status='active', updated_at='2026-11-25T00:00:00.000Z' WHERE id=?").run(id1);
-const id4 = idOf(run({ action: "add", title: "丁", steps: ["d1"], when: "later" }));
+const id4 = idOf(run({ action: "add", title: "丁", steps: ["d1"], when: "later", ...TP }));
 d.prepare("UPDATE tasks SET status='active', updated_at='2026-11-25T01:00:00.000Z' WHERE id=?").run(id4);
 ok(actCount() === 2 && normalizeProjects(testPid) === 1, "normalizeProjects: 2 条进行中 → 归位 1 条");
 ok(actCount() === 1 && stOf(id4) === "active" && stOf(id1) === "queued", "归位后最近更新的留进行中, 其余转排队");
@@ -233,23 +237,24 @@ openLedger(`/tmp/${SC}`, "s5");
 let widget = [];
 const capture = (_n, lines) => { widget = lines ?? []; };
 refreshWidget(capture);
-ok(widget.length === 2 && widget[0].includes("本会话未接手") && widget[1] === "◇ 项目 进行中 1 · 排队 1", "widget: 未接手会话 = 一行摘要 + 项目计数");
+const q1 = d.prepare("SELECT COUNT(*) n FROM tasks WHERE status='queued'").get().n, a1 = d.prepare("SELECT COUNT(*) n FROM tasks WHERE status='active'").get().n;
+ok(widget.length === 2 && /本会话未接手|全库进行中 \d+ 个/.test(widget[0]) && widget[1] === `◇ 全库 进行中 ${a1} · 排队 ${q1}`, "widget: 未接手会话 = 一行摘要 + 全库计数(cwd 无默认项目时显示全库进行中)");
 run({ action: "continue", id: id4 });
 refreshWidget(capture);
-ok(widget.length === 3 && widget[0].includes(`T${id4} `) && widget[1] === "  [ ] d1" && widget[2] === "◇ 项目 进行中 1 · 排队 1", "widget: 接手后 = 标题 + 清单 + 项目计数");
-const id5 = idOf(run({ action: "add", title: "戊", steps: ["e1"], when: "now" }));
+ok(widget.length === 3 && widget[0].includes(`T${id4} `) && widget[1] === "  [ ] d1" && widget[2] === `◇ 全库 进行中 ${a1} · 排队 ${q1}`, "widget: 接手后 = 标题 + 清单 + 全库计数");
+const id5 = idOf(run({ action: "add", title: "戊", steps: ["e1"], when: "now", ...TP }));
 refreshWidget(capture);
-ok(!widget.join("\n").includes(`T${id4} `) && sessionHasTask() === true && widget[widget.length - 1] === "◇ 项目 进行中 1 · 排队 2", "widget: 被顶替回排队的任务清出, 本会话在做的是新任务");
+ok(!widget.join("\n").includes(`T${id4} `) && sessionHasTask() === true && widget[widget.length - 1] === `◇ 全库 进行中 ${a1} · 排队 ${q1 + 1}`, "widget: 被顶替回排队的任务清出, 本会话在做的是新任务");
 ok(/▣|▦|✔|✖/.test(fmtTasks(true)), "/tasks all 输出含状态标记");
 // 2026-11-30: advisor 任务口径只给本会话接手任务; 排队超 7 天只计数不列标题
 let tctx = sessionTaskContext();
-ok(tctx.lines.length === 1 && tctx.lines[0].startsWith(`T${id5} `) && tctx.queued === 2, "advisor 任务口径: 本会话接手任务 1 条 + 排队 2(排队任务不再冒充活跃任务)");
+ok(tctx.lines.length === 1 && tctx.lines[0].startsWith(`T${id5} `) && tctx.queued === q1 + 1, "advisor 任务口径: 本会话接手任务 1 条 + 全库排队(排队任务不再冒充活跃任务)");
 openLedger(`/tmp/${SC}`, "s7");
 tctx = sessionTaskContext();
-ok(tctx.lines.length === 0 && tctx.queued === 2, "advisor 任务口径: 未接手会话 → 空清单");
+ok(tctx.lines.length === 0 && tctx.queued === q1 + 1, "advisor 任务口径: 未接手会话 → 空清单");
 d.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(new Date(Date.now() - 10 * 86400_000).toISOString(), new Date(Date.now() - 10 * 86400_000).toISOString(), id1);
 const secStale = taskLedgerSection();
-ok(/排队 2/.test(secStale) && /另 1 条排队超过 7 天/.test(secStale) && !secStale.includes(`T${id1} `), "task-ledger 段: 排队超 7 天的只计数不列标题");
+ok(new RegExp(`排队 ${q1 + 1}`).test(secStale) && /另 \d+ 条超 7 天/.test(secStale) && !secStale.includes(`T${id1} `), "task-ledger 段: 排队超 7 天的只计数不列标题");
 
 // ---- 2026-12-05: 防积压四件(A 分诊行 / B 陈旧降级 / C 取代警告 / D 批量+年龄) ----
 // A: 排队超 14 天未动 → 注入段强制分诊行(列 id+标题+天数, 提示拍板)
@@ -258,7 +263,7 @@ const secTri = taskLedgerSection();
 ok(/⚠ 陈旧待拍板/.test(secTri) && secTri.includes(`T${id1}`) && /16天/.test(secTri) && /continue 接手/.test(secTri), "A: 排队超 14 天未动 → 强制分诊行(拍板 continue/cancel/保留)");
 // B: active 停滞 7 天(无 step/continue/接手活动) → 新会话开账自动降级排队
 openLedger(`/tmp/${SC}`, "s8");
-const idB = idOf(run({ action: "add", title: "陈旧进行中探测", steps: ["x"], when: "now" }));
+const idB = idOf(run({ action: "add", title: "陈旧进行中探测", steps: ["x"], when: "now", ...TP }));
 const bd = new Date(Date.now() - 8 * 86400_000).toISOString();
 d.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?").run(bd, bd, idB);
 d.prepare("UPDATE task_sessions SET joined_at = ? WHERE task_id = ?").run(bd, idB);
@@ -266,14 +271,14 @@ const demoted = demoteStaleActive(testPid, new Set());
 ok(demoted.length === 1 && demoted[0].id === idB && demoted[0].days === 8 && stOf(idB) === "queued" && actCount() === 0, "B: 陈旧进行中(7天无活动) → 自动降级排队, 接手位解锁");
 ok(/启动/.test(run({ action: "continue", id: id1 })) && stOf(id1) === "active", "B: 降级后排队任务可接手启动(不再被死 active 挡)");
 // C: add 相似标题 → 取代警告(纯提示, 旧行不动)
-const idC1 = idOf(run({ action: "add", title: "月度职工数据分析对比检查", steps: ["x"], when: "now" }));
-const resSim = run({ action: "add", title: "月度职工数据分析对比重设计", steps: ["x"], when: "later" });
+const idC1 = idOf(run({ action: "add", title: "月度职工数据分析对比检查", steps: ["x"], when: "now", ...TP }));
+const resSim = run({ action: "add", title: "月度职工数据分析对比重设计", steps: ["x"], when: "later", ...TP });
 ok(/⚠ 疑似与既有任务重叠/.test(resSim) && resSim.includes(`T${idC1}`), "C: bigram Dice 相似 → 取代警告");
-const resCon = run({ action: "add", title: "月度职工数据分析对比检查(补充)", steps: ["x"], when: "later" });
+const resCon = run({ action: "add", title: "月度职工数据分析对比检查(补充)", steps: ["x"], when: "later", ...TP });
 ok(/⚠ 疑似与既有任务重叠/.test(resCon) && resCon.includes(`T${idC1}`), "C: 标题包含(≥4字归一化) → 取代警告");
 // D: cancel 批量 + /tasks 显年龄
-const idD1 = idOf(run({ action: "add", title: "批量作废一号", steps: ["x"], when: "later" }));
-const idD2 = idOf(run({ action: "add", title: "批量作废二号", steps: ["x"], when: "later" }));
+const idD1 = idOf(run({ action: "add", title: "批量作废一号", steps: ["x"], when: "later", ...TP }));
+const idD2 = idOf(run({ action: "add", title: "批量作废二号", steps: ["x"], when: "later", ...TP }));
 ok(/已作废/.test(run({ action: "cancel", id: [idD1, idD2] })) && stOf(idD1) === "cancelled" && stOf(idD2) === "cancelled", "D: cancel 传 id 数组批量作废");
 ok(/只支持单个/.test(run({ action: "continue", id: [idD1] })), "D: 非 cancel 动作拒绝数组 id");
 ok(/\(\d+d 未动\)/.test(fmtTasks(false)), "D: /tasks 未归档任务带未动天数");
@@ -363,6 +368,38 @@ ok(consolidateDue(SC) === true, "闸门: 旧 log(2 天前, 出 24h 间隔) 且�
 getFactsDb().prepare("INSERT INTO consolidation_log(ts, scope, ops_json, model, stats_json) VALUES (?,?,?,?,?)")
   .run(iso(0), SC, "[]", "test", "{}");
 ok(consolidateDue(SC) === false, "闸门: 新 log(刚梳理过, 24h 内) → false");
+
+// ---- T213 classify: 项目自动归类(纯函数, 不碰库) ----
+{
+  const CP = [
+    { id: 1, name: "zhpt-ju", aliases: ["zhpt", "列检"], description: "运用车间职工上下班道路交通安全管理、私家车统计、台账电子化", paths: ["/Users/tongxl/work/project/zhpt-ju"], kind: "work" },
+    { id: 2, name: "carliber-memory", aliases: ["cm"], description: "pi 扩展记忆系统: facts/lessons/任务台账", paths: ["/Users/tongxl/personal-project/carliber-memory"], kind: "personal" },
+    { id: 3, name: "rust-pet", aliases: [], description: "桌宠 Tauri 应用", paths: ["/Users/tongxl/personal-project/rust-pet"], kind: "personal" },
+  ];
+  const cl = (cwd, text, root = null, explicit = null) => classifyProject({ cwd, text, explicit, projects: CP, cwdRoot: root });
+  ok(cl("/Users/tongxl/personal-project/rust-pet", "桌宠适配 ZCode", "/Users/tongxl/personal-project/rust-pet").projectId === 3, "classify[回归]: git 根=rust-pet 不被排在前的 zhpt-ju 抢(root 不进所有项目候选)");
+  ok(cl("/Users/tongxl/personal-project/rust-pet", "随便").projectId === 3 && cl("/Users/tongxl/personal-project/rust-pet", "随便").confidence === 1, "classify: paths 精确 → 1.00");
+  ok(cl("/Users/tongxl", "职工台账电子化存储查询").projectId === 1, "classify: 描述召回率 → zhpt-ju(短标题 vs 长描述 dice 失灵, 用召回)");
+  ok(cl("/Users/tongxl", "导入 ssh config 到 Motty").projectId === null, "classify: 都不中 → 无项目(null)");
+  ok(cl("/tmp", "任务修复功能更新检查").projectId === null, "classify: 停用词/通用词不乱归");
+  ok(cl("/Users/tongxl", "zhpt-ju 同步源改 HTTP").confidence === 1, "classify: 名字完整出现 → 1.00");
+  ok(cl("/Users/tongxl", "carliber-memory 改 index.ts", null, "rust-pet").projectId === 3, "classify: 显式别名优先于语义");
+  ok(cl("/Users/tongxl", "x", null, "不存在项目").needConfirm === true, "classify: 显式但未注册 → null + needConfirm");
+  const deep = cl("/Users/tongxl/work/project/zhpt-ju/src/deep/a/b/c/d/e/f/g/h", "随便", "/Users/tongxl/work/project/zhpt-ju");
+  ok(deep.projectId === 1 && deep.confidence >= 0.4, `classify: 深子目录 paths 衰减仍 ≥0.4 (${deep.confidence})`);
+  ok(/压过|语义另指/.test(cl("/Users/tongxl/work/project/zhpt-ju", "carliber-memory 改 index.ts", "/Users/tongxl/work/project/zhpt-ju").reason), "classify: 路径与语义冲突时 reason 说明两边");
+  ok(resolveByName(CP, "CM").id === 2 && resolveByName(CP, "列检").id === 1, "resolveByName: 大小写不敏感 + 别名");
+}
+// ---- T213 diary: 工作单元合并(同 task_id → 更新不新建) ----
+{
+  const m1 = writeDiaryEntry({ taskId: "T__merge_probe__", projectId: null, title: "合并探针一", status: "manual" });
+  const m2 = writeDiaryEntry({ taskId: "T__merge_probe__", projectId: null, title: "合并探针二", outcome: "有结论", status: "manual" });
+  ok(m1.merged === false && m2.merged === true && m2.id === m1.id, "diary: 第二次同 task_id → merged=true 同 id");
+  const rows = getFactsDb().prepare("SELECT id, title, outcome FROM diary WHERE task_id=?").all("T__merge_probe__");
+  ok(rows.length === 1 && rows[0].outcome === "有结论", "diary: 同 task_id 两次写 → 合并为 1 条(outcome 补写)");
+  ok(getFactsDb().prepare("SELECT local_date FROM diary WHERE id=?").get(rows[0].id).local_date.match(/^\d{4}-\d{2}-\d{2}$/), "diary: local_date 列回填 YYYY-MM-DD");
+  getFactsDb().prepare("DELETE FROM diary WHERE task_id=?").run("T__merge_probe__");
+}
 
 // ---- 清理(全部测试 scope 数据) ----
 getFactsDb().prepare("DELETE FROM facts WHERE scope=?").run(SC);

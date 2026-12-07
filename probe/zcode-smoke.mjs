@@ -169,7 +169,7 @@ try {
   ok(/已创建 T\d+/.test(add?.result?.content?.[0]?.text ?? ""), "mcp: task add 分诊排队");
   sendm({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "task", arguments: { action: "list" } } });
   const tl = await waitReply(5);
-  ok(/▦ 排队 T\d+ 冒烟任务/.test(tl?.result?.content?.[0]?.text ?? ""), "mcp: task list 展示排队任务");
+  ok(/▦ T\d+ 冒烟任务/.test(tl?.result?.content?.[0]?.text ?? ""), "mcp: task list 展示排队任务(T213 跨项目分组格式)");
   sendm({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "diary", arguments: { text: "冒烟流水一行" } } });
   const di = await waitReply(6);
   ok(/已记流水/.test(di?.result?.content?.[0]?.text ?? ""), "mcp: diary 记流水");

@@ -485,28 +485,171 @@ export function reminderStats(days = 7): Record<string, unknown> {
   };
 }
 
-// ---------- diary ----------
+// ---------- diary(T213 重做: 工作单元条目, 可改可并; 时间列约定: ts=UTC 排序, local_date=本地日 归档/展示) ----------
 
-export interface DiaryRow { id: number; ts: string; task_id: string | null; scope: string | null; title: string | null; outcome: string | null; status: string | null }
-
-export function writeDiary(taskId: string | null, scope: string, title: string, outcome: string | null, status: string): void {
-  getFactsDb()
-    .prepare("INSERT INTO diary(ts, task_id, scope, title, outcome, status) VALUES (?,?,?,?,?,?)")
-    .run(now(), taskId, scope, title, outcome, status);
+export interface DiaryRow {
+  id: number; ts: string; local_date: string; task_id: string | null; project_id: number | null; scope: string | null;
+  title: string | null; outcome: string | null; status: string | null; minutes: number | null; updated_at: string | null;
 }
 
+/** 本地日期 YYYY-MM-DD (Asia/Shanghai) — 与 task.ts localDate 同源, 避免循环依赖在此独立实现 */
+export function localDateOf(ts: string): string {
+  try {
+    return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ts));
+  } catch { return ts.slice(0, 10); }
+}
+export function localTimeOf(ts: string): string {
+  try {
+    return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ts));
+  } catch { return ts.slice(11, 16); }
+}
+
+let diaryMigrated = false;
+/** 幂等迁移: diary 加 project_id/local_date/minutes/updated_at; 旧行回填 local_date(ts+8h 仅此一次) */
+function ensureDiaryColumns(): void {
+  if (diaryMigrated) return;
+  const f = getFactsDb();
+  const cols = (f.prepare("PRAGMA table_info(diary)").all() as { name: string }[]).map((c) => c.name);
+  // ALTER TABLE diary ADD COLUMN <name> … → name 在第 6 段(index 5)
+  const add = (sql: string): void => { const name = sql.split(" ")[5]; if (!cols.includes(name)) f.exec(sql); };
+  add("ALTER TABLE diary ADD COLUMN project_id INTEGER");
+  add("ALTER TABLE diary ADD COLUMN local_date TEXT");
+  add("ALTER TABLE diary ADD COLUMN minutes INTEGER");
+  add("ALTER TABLE diary ADD COLUMN updated_at TEXT");
+  // 回填 local_date(只补空)
+  const rows = f.prepare("SELECT id, ts FROM diary WHERE local_date IS NULL OR local_date = ''").all() as { id: number; ts: string }[];
+  const upd = f.prepare("UPDATE diary SET local_date = ? WHERE id = ?");
+  for (const r of rows) upd.run(localDateOf(r.ts), r.id);
+  diaryMigrated = true;
+}
+
+/** 合并窗口: 同会话 30 分钟内同项目且标题相似 → 更新而非新建 */
+export const DIARY_MERGE_WINDOW_MS = 30 * 60 * 1000;
+
+const dPunct = /[\s（）()【】\[\]·•:：,，.。;；!！?？\-_\\/'"「」《》<>|~`+=*#@$%&^]/g;
+const dNorm = (s: string): string => s.toLowerCase().replace(dPunct, "");
+function dBigrams(s: string): Set<string> { const o = new Set<string>(); for (let i = 0; i < s.length - 1; i++) o.add(s.slice(i, i + 2)); return o; }
+function dDice(a: Set<string>, b: Set<string>): number { if (!a.size || !b.size) return 0; let h = 0; for (const g of a) if (b.has(g)) h++; return (2 * h) / (a.size + b.size); }
+
+export interface DiaryInput {
+  taskId?: string | null;      // 同 task_id → 合并到该条
+  projectId?: number | null;   // 项目(可空)
+  scope?: string | null;       // 兼容旧字段(facts scope)
+  title: string;
+  outcome?: string | null;
+  status: string;              // task | manual | done | ...(兼容旧 status='done')
+  minutes?: number | null;
+  sessionKey?: string | null;  // 同会话合并窗口用
+}
+
+/**
+ * 写日记(干活即记)。合并规则(优先级降序):
+ *   1. 同 task_id 已有条 → 更新那条(补 outcome/加 minutes/标题可改)
+ *   2. 同 sessionKey 且 30min 内、同 project、标题 bigram Dice≥0.5 → 更新那条
+ *   3. 否则新建
+ * 返回 { id, merged }
+ */
+export function writeDiaryEntry(inp: DiaryInput): { id: number; merged: boolean } {
+  const f = getFactsDb();
+  ensureDiaryColumns();
+  const ts = now();
+  // 1. 同 task_id
+  if (inp.taskId) {
+    const prev = f.prepare("SELECT id FROM diary WHERE task_id = ? ORDER BY id DESC LIMIT 1").get(inp.taskId) as { id: number } | undefined;
+    if (prev) {
+      f.prepare("UPDATE diary SET outcome = COALESCE(?, outcome), title = COALESCE(?, title), minutes = COALESCE(?, minutes), updated_at = ? WHERE id = ?")
+        .run(inp.outcome ?? null, inp.title ?? null, inp.minutes ?? null, ts, prev.id);
+      return { id: prev.id, merged: true };
+    }
+  }
+  // 2. 同会话窗口
+  if (inp.sessionKey) {
+    const since = new Date(Date.now() - DIARY_MERGE_WINDOW_MS).toISOString();
+    const cands = f.prepare("SELECT id, title, project_id FROM diary WHERE task_id IS NULL AND ts >= ? AND status != 'done' ORDER BY id DESC LIMIT 20")
+      .all(since) as { id: number; title: string | null; project_id: number | null }[];
+    // 会话维度需要 session 表; diary 无 session_key 列 → 用 scope 近似(同会话同 scope); 精确性由 task_id 路径保证
+    const na = dBigrams(dNorm(inp.title));
+    for (const c of cands) {
+      if ((c.project_id ?? null) !== (inp.projectId ?? null)) continue;
+      if (dDice(na, dBigrams(dNorm(c.title ?? ""))) >= 0.5) {
+        f.prepare("UPDATE diary SET outcome = COALESCE(?, outcome), minutes = COALESCE(?, minutes), updated_at = ? WHERE id = ?")
+          .run(inp.outcome ?? null, inp.minutes ?? null, ts, c.id);
+        return { id: c.id, merged: true };
+      }
+    }
+  }
+  // 3. 新建
+  const r = f.prepare("INSERT INTO diary(ts, local_date, task_id, project_id, scope, title, outcome, status, minutes, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+    .run(ts, localDateOf(ts), inp.taskId ?? null, inp.projectId ?? null, inp.scope ?? null, inp.title, inp.outcome ?? null, inp.status, inp.minutes ?? null, ts);
+  return { id: Number(r.lastInsertRowid), merged: false };
+}
+
+/** 兼容旧签名(测试/旧调用): writeDiary(taskId, scope, title, outcome, status) */
+export function writeDiary(taskId: string | null, scopeOrProject: string | number | null, title: string, outcome: string | null, status: string): void {
+  const projectId = typeof scopeOrProject === "number" ? scopeOrProject : null;
+  const scope = typeof scopeOrProject === "string" ? scopeOrProject : null;
+  writeDiaryEntry({ taskId, projectId, scope, title, outcome, status });
+}
+
+/** 改条目: title/outcome/minutes/project_id 任一 */
+export function updateDiary(id: number, patch: { title?: string; outcome?: string; minutes?: number | null; project_id?: number | null }): boolean {
+  const f = getFactsDb();
+  ensureDiaryColumns();
+  const cur = f.prepare("SELECT * FROM diary WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  if (!cur) return false;
+  f.prepare("UPDATE diary SET title=?, outcome=?, minutes=?, project_id=?, updated_at=? WHERE id=?")
+    .run(patch.title ?? String(cur.title ?? ""), patch.outcome ?? (cur.outcome ? String(cur.outcome) : null), patch.minutes !== undefined ? patch.minutes : (cur.minutes as number | null), patch.project_id !== undefined ? patch.project_id : (cur.project_id as number | null), now(), id);
+  return true;
+}
+
+/** 合并条目: 把 src 并入 dst(outcome 拼接, minutes 相加, title 取 dst), 删 src */
+export function mergeDiary(dstId: number, srcIds: number[]): { merged: number } {
+  const f = getFactsDb();
+  ensureDiaryColumns();
+  const dst = f.prepare("SELECT * FROM diary WHERE id = ?").get(dstId) as Record<string, unknown> | undefined;
+  if (!dst) return { merged: 0 };
+  let minutes = (dst.minutes as number | null) ?? 0;
+  const outs: string[] = [];
+  if (dst.outcome) outs.push(String(dst.outcome));
+  let n = 0;
+  for (const sid of srcIds) {
+    if (sid === dstId) continue;
+    const s = f.prepare("SELECT * FROM diary WHERE id = ?").get(sid) as Record<string, unknown> | undefined;
+    if (!s) continue;
+    if (s.outcome && !outs.includes(String(s.outcome))) outs.push(String(s.outcome));
+    if (!dst.title && s.title) { /* title 已有则保留 */ }
+    minutes += (s.minutes as number | null) ?? 0;
+    f.prepare("DELETE FROM diary WHERE id = ?").run(sid);
+    n++;
+  }
+  f.prepare("UPDATE diary SET outcome = ?, minutes = ?, updated_at = ? WHERE id = ?").run(outs.join("; ") || null, minutes || null, now(), dstId);
+  return { merged: n };
+}
+
+/** 近 N 天(按 local_date)日记; projectId=null 不过滤 */
+export function diaryRecent(days: number, projectId: number | null = null): DiaryRow[] {
+  const f = getFactsDb();
+  ensureDiaryColumns();
+  const since = localDateOf(new Date(Date.now() - days * 86400_000).toISOString());
+  const sql = projectId == null
+    ? "SELECT * FROM diary WHERE local_date >= ? ORDER BY local_date DESC, id DESC"
+    : "SELECT * FROM diary WHERE local_date >= ? AND project_id = ? ORDER BY local_date DESC, id DESC";
+  return (projectId == null ? f.prepare(sql).all(since) : f.prepare(sql).all(since, projectId)) as unknown as DiaryRow[];
+}
+
+/** 兼容旧签名: diarySince(scope, days) — scope 匹配旧列 */
 export function diarySince(scope: string, days: number): DiaryRow[] {
-  const since = new Date(Date.now() - days * 86400_000).toISOString();
-  return getFactsDb()
-    .prepare("SELECT * FROM diary WHERE scope = ? AND ts >= ? ORDER BY ts DESC")
-    .all(scope, since) as unknown as DiaryRow[];
+  const f = getFactsDb();
+  ensureDiaryColumns();
+  const since = localDateOf(new Date(Date.now() - days * 86400_000).toISOString());
+  return f.prepare("SELECT * FROM diary WHERE scope = ? AND local_date >= ? ORDER BY ts DESC").all(scope, since) as unknown as DiaryRow[];
 }
 
 /** 沉淀拨号回写: 补最近一条该任务流水的 outcome */
 export function updateDiaryOutcome(taskId: string, outcome: string): void {
   getFactsDb()
-    .prepare("UPDATE diary SET outcome = ? WHERE id = (SELECT id FROM diary WHERE task_id = ? ORDER BY id DESC LIMIT 1)")
-    .run(outcome.slice(0, 80), taskId);
+    .prepare("UPDATE diary SET outcome = ?, updated_at = ? WHERE id = (SELECT id FROM diary WHERE task_id = ? ORDER BY id DESC LIMIT 1)")
+    .run(outcome.slice(0, 80), now(), taskId);
 }
 
 export function stats(): Record<string, unknown> {

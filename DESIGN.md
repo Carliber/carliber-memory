@@ -58,12 +58,16 @@ CREATE TABLE facts (             -- 事实/偏好/决策, 任务结束沉淀
   scope TEXT NOT NULL, status TEXT NOT NULL,   -- conflict 待裁决双条并存
   origin TEXT, counters_json TEXT, created_at TEXT, updated_at TEXT
 );
-CREATE TABLE diary (             -- 任务日记: 一个任务一行
+CREATE TABLE diary (             -- 工作日记: 一个工作单元一行(M13 重做)
   id INTEGER PRIMARY KEY,
-  ts TEXT,                       -- 收口时间
-  task_id TEXT, scope TEXT,      -- 对应任务; 第一轴=项目(scope 必填, 任务继承)
-  title TEXT, outcome TEXT,      -- 一句话结果(模板拼, 零拨号)
-  status TEXT                    -- done | abandoned | interrupted(会话中断, 下次开场补记)
+  ts TEXT,                       -- UTC ISO, 排序/区间用
+  local_date TEXT,               -- YYYY-MM-DD Asia/Shanghai; 日/周/月归档与展示只用它(M13 时间列约定)
+  task_id TEXT,                  -- 对应任务; 同 task_id 再写=合并到该条
+  project_id INTEGER,            -- → tasks.projects.id, 可空(无项目); 旧 scope 列保留兼容
+  scope TEXT, title TEXT, outcome TEXT,
+  status TEXT,                   -- done | manual | abandoned | interrupted
+  minutes INTEGER,               -- 可选工时(周报/月报用)
+  updated_at TEXT
 );
 CREATE TABLE episode (           -- 会话摘要只读引用(memo.jsonl, 零改动对方)
   id TEXT PRIMARY KEY, memo_ref TEXT, scope TEXT, created_at TEXT
@@ -73,12 +77,13 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 );
 -- 检索: 不建 FTS——个人库 ≤500 条, 装载时内存全扫+子串匹配微秒级, 零中文分词烦恼
 -- 升级路径: 库 >5000 条再议 FTS/embedding(现在 YAGNI)
--- 装载: 开场拉当前项目(scope 命中)近 3 天 diary; 换项目只看新项目流水; 更早 /memory diary --since <N>d
+-- 装载: 开场拉近 3 天(按 local_date) diary, 有默认项目只看该项目, 否则全库按日分组; 更早 /memory diary --since <N>d [--project 名|all]
 -- M11 装载预算: facts 注入按 updated_at 降序截 1600 字符(factsForLoadBudgeted), 溢出尾行提示走 recall 惰性查询; 教训休眠 isLessonDormant(hit≥20 零失败 30 天无犯错, critical 豁免)只裁装载索引, 规则命中/硬闸/advisor 不受影响; 自动梳理 consolidateDue(consolidation_log 首次被消费: 24h 间隔+新增≥8)挂归档沉淀后
 -- 写入: 任务 done/settle 钩子顺带写一行(与沉淀拨号同钩子, 零额外成本)
 ```
 
 **tasks.db**(M5): task 三层关系(projects/tasks/steps)与 settle 账务字段原表结构平移。
+**M13 项目→任务两层 + 自动归类(2026-12-07, [docs/DESIGN-T213-two-layer.md](docs/DESIGN-T213-two-layer.md))**: **项目 = 注册表条目, 不是目录**。`projects` 加 `aliases`(JSON)/`description`/`paths`(JSON)/`kind`(work|personal|infra|misc), `slug` 即 name; `tasks.project_id` **可空**(无项目任务); `sessions` 不再属于项目(`project_id` 可空), 加 `cwd` 列记会话工作目录(定位 jsonl 用)。归类走 `classify.ts` 本地打分不调 LLM: 显式 `project=` 1.0 → cwd 命中 `paths` 前缀/git 根名==项目名 → 标题+goal 与 name/aliases(完整出现)及 description(召回率)打分 → 都不中 = 无项目; 置信 <0.6 返回文本附"⚠请确认归属", 显式指定未注册项目则**拒绝**。cwd 不再建壳项目: 不命中任何 paths/git 根即无默认项目。会话可做多项目: `task list` 全库按项目分组, `continue/step/done/cancel/move` 按 id 全局寻址, `task move <id> <名|none>` 改归属。**时间列约定**: 全部带时间的表同时存 `ts`(UTC) + `local_date`(本地日), 日/周/月归档与展示只用 `local_date`, 禁从 `ts` 二次换算(根因: UTC `Z` 在 00:00–08:00 CST 窗口被读成前一天)。**diary 重做**: 一个工作单元一条, 同 task_id 或同会话 30min 内同项目标题相似 → 更新而非新建, 工具 `diary` 加 action add|update|merge|list, `minutes` 可选工时; `kind=work` 项目的 diary = 工作日志原料, `/memory worklog [--since N] [--project 名] [--all]` 按日期×项目输出喂 work-log 技能。迁移: `migrate-apply.mjs`(幂等; 删 0 任务壳/tongxl+work 壳任务 classify 分拣/diary 回填 project_id) + `diary-dedup.mjs`(旧双条并条), 备份 `backups/T213-*`。
 **M7 任务模型(2026-11-25)**: 任务属于项目、不随会话绑定; `status` = `active`(进行中, 每项目 ≤1) / `queued`(排队, 按创建序) / `done` / `cancelled`, 表结构不变。新任务 `add` 时分诊: `when=now` → 成为进行中并由创建会话接手, 原进行中带进度回排队(顶替时 touch `updated_at`, 年龄从顶替重计); `when=later` → 排队。会话须 `continue` 接手才能 `step`; 排队任务仅在项目无进行中时可接手启动。开账时 `normalizeProjects()` 把遗留的多条进行中归位(每项目最近更新的留, 其余转排队, 幂等)。
 **M12 防积压四件(2026-12-05)**: 陈旧度统一以 `coalesce(updated_at, created_at)` 计(顶替/划步/continue 均 touch)。① 排队超 14 天未动 → 台账段强制分诊行(列 id+标题+天数, 拍板 continue/cancel/保留); ② active 停滞 7 天无活动(无 step/continue/update, 也无任何会话近期接手, 本会话恢复接手除外) → 开账 `demoteStaleActive()` 自动降级排队(不动 `updated_at`, 保留年龄证据→立即进分诊行; 解锁排队接手); ③ `add` 相似取代警告(同项目未归档任务标题归一化后包含(≥4字)或 bigram Dice≥0.5 → 返回文本附重叠提示, 纯提示不自动动); ④ `/tasks` 未归档任务显 `(Nd 未动)` 年龄, `cancel` 支持 id 数组批量作废(其余动作仍单 id)。
 **M5 前**: 真源在 carliber-task 的库, 读管线生命周期段**直读原库实时投影**(不物化、无同步), 教训/知识两库均不存 task 行。
@@ -217,13 +222,14 @@ lessons.db 两张流水表, 每条注入/每次拨号各落一行(纯本地, 零
 ## 6. 命令与工具
 
 工具:
-- `task` — M5 前由 carliber-task 扩展注册(本扩展不注册, 避免同名冲突), M5 接管; M7 动作: add(title,goal,steps,when) 分诊 / continue(id) 接手 / step(id,n) 仅限本会话接手的进行中任务 / update / done / cancel(id 或 id 数组) 作废留档(可批量清陈账) / list; M12: add 附相似取代警告, 排队陈旧入强制分诊行
+- `task` — M5 前由 carliber-task 扩展注册(本扩展不注册, 避免同名冲突), M5 接管; M7 动作: add(title,goal,steps,when) 分诊 / continue(id) 接手 / step(id,n) 仅限本会话接手的进行中任务 / update / done / cancel(id 或 id 数组) 作废留档(可批量清陈账) / list; M12: add 附相似取代警告, 排队陈旧入强制分诊行; M13: add(project?) 自动归类 / move(id,to) 改归属 / list(project?,all?) 全库按项目分组
+- `diary` — M13: 工作日记, 干活即记(含不值得登台账的简单任务), action add(text,outcome?,minutes?,project?) | update(id,text?,outcome?,minutes?) | merge(id,ids) 并条 | list(days?,project?); 同 task_id/同会话 30min 相似自动合并, 不要每轮对话记一条
 - `retain` / `recall` / `forget` — facts.db 直写/查/删(fact 免审, retain 本地子串去重)
 - `resolve` — conflict 裁决
 
 命令:
 - 教训侧: `/lesson list|fail|on|off`(兼容) + `/memory lessons [--pending|--sev]`
-- 知识侧: `/memory facts [--expired]` `/memory diary [--since <N>d]` `/memory search <kw>`(双库) `/memory approve|reject <id>`(教训审批门, pending→active, 资格仅看 severity) `/memory consolidate`(手动触发③) `/memory resolve` `/memory stats`(双库口径: 条目/召回/注入/拨号成功率) `/memory log [N] [all]` `/memory noise|useful [N]`(§2.8)
+- 知识侧: `/memory facts [--expired]` `/memory diary [add <文本> [--project 名] [--outcome 结果] [--min 分钟] | edit <id> <文本> | merge <id> <id…> | list [--since N] [--project 名|all]]` `/memory project [list | add <名> [--kind work|personal|infra|misc] [--desc 文本] [--alias a,b] [--path p1,p2] | rm <名>]`(M13 项目注册表) `/memory worklog [--since N] [--project 名] [--all]`(M13 工作日志, 只含 kind=work) `/memory search <kw>`(双库) `/memory approve|reject <id>`(教训审批门, pending→active, 资格仅看 severity) `/memory consolidate`(手动触发③) `/memory resolve` `/memory stats`(双库口径: 条目/召回/注入/拨号成功率) `/memory log [N] [all]` `/memory noise|useful [N]`(§2.8)
 
 ## 7. 里程碑(每步独立可验证可回退)
 

@@ -15,7 +15,8 @@ import { Type } from "typebox";
 import {
   type Lesson, listActiveLessons, factsForLoad, factsForLoadBudgeted, isLessonDormant,
   searchFacts, retainFact, archiveFact, settleFact,
-  resolveConflict, diarySince, updateDiaryOutcome, stats, writeDiary, bumpLessonCounter,
+  resolveConflict, diaryRecent, updateDiaryOutcome, stats, writeDiary, writeDiaryEntry, updateDiary, mergeDiary, localTimeOf,
+  type DiaryRow, bumpLessonCounter,
   insertLessonDraft, buildDetectorJson, logReminder,
 } from "./db.ts";
 import { callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt, maybeAutoConsolidate, type AdvisorNote } from "./advisor.ts";
@@ -166,10 +167,19 @@ function buildOpenSection(): string | null {
     for (const f of facts) parts.push(`- ${f.content}${f.tags ? ` (${f.tags})` : ""}${f.scope === "global" ? " [全局]" : ""}`);
     if (hidden > 0) parts.push(`- …另有 ${hidden} 条更早记忆未装载, 需要时用 recall 查询`);
   }
-  const diary = diarySince(sessionSlug, 3);
+  const diary = diaryRecent(3, TL.projectId);
   if (diary.length) {
-    parts.push("[近 3 天任务流水 diary]");
-    for (const d of diary) parts.push(`- ${d.ts.slice(5, 16)} ${d.title}${d.outcome ? ` — ${d.outcome}` : ""}`);
+    parts.push(`[近 3 天工作日记 diary${TL.projectId != null ? ` · 项目 ${TL.projectSlug}` : " · 全部"}]`);
+    // 按 local_date 分组(时间列约定: 展示本地日期, UTC 原始值不出现)
+    const byDay = new Map<string, DiaryRow[]>();
+    for (const d of diary) {
+      if (!byDay.has(d.local_date)) byDay.set(d.local_date, []);
+      byDay.get(d.local_date)!.push(d);
+    }
+    for (const [day, list] of byDay) {
+      parts.push(`${day}:`);
+      for (const d of list) parts.push(`  - ${localTimeOf(d.ts)} ${d.title}${d.outcome ? ` — ${d.outcome}` : ""}${TL.projectId == null && d.project_id != null ? ` [${TL.projectName(d.project_id)}]` : ""}`);
+    }
   }
   // 索引只列高危 + 本项目教训(2026-11-30): 通用教训每会话全量装载约 800 字且过半与 AGENTS.md 规则重复; 一般教训仅命中时注入
   // M11 休眠: 高命中零失败且 30 天无犯错的教训退出索引(规则命中/硬闸/advisor 不受影响, 记 failure 即苏醒)
@@ -194,7 +204,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const c = ctx as unknown as Ctx;
     uiNotify = c.hasUI ? (msg: string, level?: string) => c.ui.notify(msg, level ?? "info") : null;
-    sessionSlug = basename(c.cwd);
+    sessionSlug = basename(c.cwd); // 仅作 facts/lessons 的 scope(本轮不切); 任务/日记不再依赖它
     injected.clear();
     resetDetector();
     advisorNoted.clear();
@@ -377,13 +387,15 @@ export default function (pi: ExtensionAPI) {
     name: "task",
     label: "Task Ledger",
     description:
-      "项目任务台账(跨会话持久; 任务属于项目, 不随会话绑定)。每项目进行中最多 1 个, 其余排队。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when) 新建并分诊, when 必填: now=立刻做(成为进行中并由本会话接手, 原进行中任务带进度回排队) | later=排队; 分诊口径: 用户要求插队/紧急/先做这个→now, 其余→later, 拿不准→later 并说明 | continue(id) 本会话接手(进行中任务直接接手; 排队任务仅在项目无进行中时接手并启动) — 未接手不能划步 | step(id,n) 划掉第 n 步 | update(id,title,goal) | done(id) 完成归档(须进行中且步骤全划完) | cancel(id 或 id 数组) 作废未归档任务(留档, 可批量清陈账) | list",
+      "项目任务台账(跨会话持久; 项目→任务两层, 任务记哪些会话做过)。每项目进行中最多 1 个, 其余排队。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?) 新建并自动归类(project 显式指定项目名/别名; 不指定按 cwd 路径/git根/标题语义归类, 都不中=无项目), when 必填: now=立刻做(成为进行中并由本会话接手, 原进行中任务带进度回排队) | later=排队; 分诊口径: 用户要求插队/紧急/先做这个→now, 其余→later, 拿不准→later 并说明 | continue(id) 本会话接手(进行中任务直接接手; 排队任务仅在项目无进行中时接手并启动) — 未接手不能划步 | step(id,n) 划掉第 n 步 | update(id,title,goal) | move(id,to) 改归属(to=项目名/别名 或 none) | done(id) 完成归档(须进行中且步骤全划完) | cancel(id 或 id 数组) 作废未归档任务(留档, 可批量清陈账) | list(project?,all?) 默认全库按项目分组",
     parameters: Type.Object({
-      action: StringEnum(["add", "continue", "step", "update", "done", "cancel", "list"] as const, { description: "动作" }),
+      action: StringEnum(["add", "continue", "step", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),
       goal: Type.Optional(Type.String({ description: "add/update: 目标/完成标准" })),
       steps: Type.Optional(Type.Array(Type.String(), { description: "add: 步骤清单,一次性拆到原子(不可再拆的小步)" })),
       when: Type.Optional(StringEnum(["now", "later"] as const, { description: "add 必填: now=立刻做(成为进行中, 原进行中带进度回排队) | later=排队" })),
+      project: Type.Optional(Type.String({ description: "add: 显式指定项目名/别名; list: 只列该项目" })),
+      to: Type.Optional(Type.String({ description: "move: 目标项目名/别名 或 none(无项目); list: all=含归档" })),
       id: Type.Optional(Type.Union([Type.Number(), Type.Array(Type.Number())], { description: "任务 ID(T 后的数字); cancel 可传数组批量作废, 其余动作仅单个" })),
       stepDone: Type.Optional(Type.Number({ description: "step: 划掉第 N 步" })),
     }),
@@ -420,7 +432,14 @@ export default function (pi: ExtensionAPI) {
   // ---- 工具: retain / recall / forget / resolve / diary / memorize-lesson ----
 
   /** 任务归档→沉淀拨号(§3 知识侧): facts 候选(去重/更新/矛盾) + diary outcome 补写; 异步不阻塞 */
-  const settleTaskFacts = (t: { id: number; title: string; goal: string | null; steps: string | null }) => {
+  const settleTaskFacts = (t: { id: number; project_id: number; title: string; goal: string | null; steps: string | null }) => {
+    // 归档后检查排队任务(T210): 有排队则提示用户接手/清账, 不依赖沉淀拨号
+    try {
+      const queued = TL.listTasks(t.project_id).filter((q) => q.status === "queued");
+      if (queued.length) {
+        notifyUI(`T${t.id} 已归档; 项目排队 ${queued.length} 条: ${queued.slice(0, 3).map((q) => `T${q.id} ${q.title}`).join(" | ")}${queued.length > 3 ? " …" : ""} — task continue <id> 接手 / task cancel <id> 作废`);
+      }
+    } catch { /* 排队查询失败不阻断归档 */ }
     if (!sessionSlug) return;
     void (async () => {
       try {
@@ -466,13 +485,18 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "recall",
     label: "Recall Facts",
-    description: "按关键词查记忆库事实(子串匹配, 当前项目+全局, 含已归档)。",
+    description: "按关键词查记忆库: facts(子串, 当前项目+全局, 含已归档) + 会话摘要(命中给 jsonl 绝对路径, 直翻该文件不必扫会话目录)。",
     parameters: Type.Object({ query: Type.String({ description: "关键词" }) }),
     async execute(_id, params) {
       const list = searchFacts(params.query).filter((f) => f.scope === "global" || f.scope === sessionSlug);
-      const text = list.length
+      let text = list.length
         ? list.map((f) => `[${f.id}] ${f.scope === "global" ? "(全局) " : ""}${f.content}${f.status !== "active" ? ` {${f.status}}` : ""}`).join("\n")
         : `无匹配事实(${params.query})`;
+      const sess = TL.searchSessions(params.query);
+      if (sess.length) {
+        text += `\n\n会话台账命中 ${sess.length} 条(直翻对应 jsonl):\n` + sess.map((s) =>
+          `[${s.startedAt.slice(0, 10)} ${s.slug}] ${s.summary.slice(0, 70)}\n  → ${s.jsonl ?? `文件未定位(key=${s.sessionKey}), 目录扫描兑底`}`).join("\n");
+      }
       return { content: [{ type: "text", text }], details: {} };
     },
   });
@@ -501,16 +525,23 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "diary",
-    label: "Write Diary",
-    description: "非任务类工作收尾时记一行流水(排查/咨询/演示/分析等无台账场景); 装载段会展示近 3 天流水供后续会话恢复上下文。任务类工作用 task 台账自动记, 勿用本工具。",
+    label: "Diary",
+    description: "工作日记(T213): 只要是干活了都记(含简单任务不值得登台账的)。一个工作单元一条, 同 task_id 或同会话 30min 内同项目标题相似自动合并, 不要每轮对话记一条。action: add(text,outcome?,minutes?,project?) | update(id,text?,outcome?,minutes?) | merge(id, ids) 并条 | list(days?,project?)",
     parameters: Type.Object({
-      text: Type.String({ description: "一句话概括做了什么(≤60字)" }),
-      outcome: Type.Optional(Type.String({ description: "可选: 结果/结论(≤40字)" })),
+      action: StringEnum(["add", "update", "merge", "list"] as const, { description: "add 默认" }),
+      text: Type.Optional(Type.String({ description: "add/update: 一句话概括做了什么(≤80字)" })),
+      outcome: Type.Optional(Type.String({ description: "add/update: 结果/结论(≤60字)" })),
+      minutes: Type.Optional(Type.Number({ description: "add/update: 工时(分钟, 可选)" })),
+      project: Type.Optional(Type.String({ description: "add: 项目名/别名; 不填按 cwd 默认项目, 无则无项目" })),
+      id: Type.Optional(Type.Number({ description: "update/merge: 目标条目 id" })),
+      ids: Type.Optional(Type.Array(Type.Number(), { description: "merge: 并入 id 的条目" })),
+      days: Type.Optional(Type.Number({ description: "list: 近 N 天(默认 3)" })),
     }),
-    async execute(_id, params) {
-      if (!sessionSlug) return { content: [{ type: "text", text: "Error: 会话未初始化" }], details: {} };
-      writeDiary(null, sessionSlug, params.text.slice(0, 80), params.outcome?.slice(0, 60) ?? null, "manual");
-      return { content: [{ type: "text", text: `已记流水: ${params.text.slice(0, 60)}` }], details: {} };
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const c = ctx as unknown as Ctx;
+      const text = TL.diaryAction(params, sessionSlug);
+      if (params.action === "list" || /^Error/.test(text)) { if (c.hasUI) c.ui.notify(text, "info"); }
+      return { content: [{ type: "text", text }], details: {} };
     },
   });
 

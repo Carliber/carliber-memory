@@ -144,3 +144,14 @@
   - zcode-smoke 28/28(含 mcp tools/call task add/list 真调用, anyOf schema 过 MCP 协议); dsh-smoke 11/11; pi -p 真实工具调用(新 Union schema)返回"无进行中/排队任务"正常
   - 真库只读(openLedger+taskLedgerSection, zhpt-ju): 进行中行正常无排队→无分诊行, fmtTasks "(0d 未动)" 年龄正确
 - 未验(需日常观察): flai T122(11-24 起 active, 停滞 10 天)下次 flai 会话开账应触发自动降级+notify——首次跨项目实证点; 分诊行对实际积压消化的转化率
+
+## M13 项目→任务两层 + 自动归类验证结论(2026-12-07)
+- **classify 纯函数**(test.mjs +11, e2e 独立 9 项): 名字完整出现 1.00 / 别名 0.85 / 描述召回率(「职工台账电子化存储查询」vs zhpt-ju 描述 → 0.75, dice 旧法仅 0.10) / paths 精确 1.00 深子目录衰减 ≥0.4 / git 根名==项目名 0.90 / 显式别名 1.0 / 都不中 NULL / 停用词不乱归 / 显式未注册 → 拒绝。**两条回归**: git 根不进所有项目候选(修前 rust-pet 目录任务被排前的 zhpt-ju 以 1.0 抢走); 路径与语义冲突时 reason 说明两边
+- **test.mjs 115/115 两遍幂等**(副本库): 原台账用例改为显式注册 `__test__` 项目 + add 传 project(新模型不再自动建壳); 文案断言随注入段/widget 改为全库计数
+- **e2e-t213.mjs 37/37**(假 pi 桩捕获 registerCommand, 直调 handler; 副本库): project add 带 kind/desc/alias/path · 同名更新 · 非法名/kind 拒绝 · task add 四条归类路径+未注册拒绝 · move 三向 · list 跨项目分组+别名过滤 · 同会话接手 2 项目互不排斥+注入段/widget 双显 · diary 指定项目/同会话相似合并(outcome+minutes 补写, local_date=YYYY-MM-DD)/不同项目不合并/update/merge 删源/list 带工时 · /memory diary add --project --outcome --min · list 按本地日分组 · edit · worklog 只含 kind=work+工时汇总+--all · project rm 有任务拒绝
+- **真库迁移**(migrate-apply.mjs, 备份 backups/T213-apply-20261207-105120): 先副本 dry-run→真跑→幂等重跑三遍验; 真库: 项目 46→12(7 work+5 personal), 删 13 Windows 壳+tongxl+work 本体, tongxl 42 条归 16/NULL 26, work 2 条(T212→NULL), diary 165 条回填 project_id; 自检 tasks=211(动态基线) 0 孤儿 0 FK 违规; 预览抽查发现 T25 错分(HmisRtk 试点归到 zhpt-ju) → move 修正。副本暴露并修: sessions.project_id 仍 NOT NULL(schema 迁移补重建) / 自检硬编码 200 任务(pi 在跑库会变 → 动态基线) / 热拷贝含 WAL 不一致 → 改 `.backup` 快照
+- **diary-dedup.mjs**: dry-run 列 23 组逐组人工复核, 21 组真重复(task 归档条+手写条同事件), 排除 2 组(#66 安装技能 vs 修模型 / #149 分析根因 vs 实施改造 = 不同事件); 真库并 23 条 184→161, 并后 outcome 拼接双方结论验证通过
+- **/reload 后真库只读核**: cwd=~/work 默认项目 null(不再造壳); 注入段 3 进行中分属 rust-pet/zhpt-synchmislj/carliber-memory 各带标; /memory project list 12 条带 kind+描述+别名+路径; worklog 只含 document/zhpt-synchmislj, 按 2026-12-07 本地日分组(非 UTC 12-06)
+- **过程纠错**: 迁移前 6 条 queued 显示消失, 查 done_at 同为 02:35:20Z 批量 → 用户另一会话手工 cancel(迁移前备份已 cancelled), 非迁移所致
+- 未验: dsh/zcode 宿主侧 diary 仍按旧 scope 归属(记收尾); 真实会话 `/memory project add` 新项目后的归类表现
+- **三宿主冒烟(分开副本, 同副本串跑会因 smoke 插的 draft 教训 id 排序靠前污染 test.mjs 的 3 条 detector 断言)**: zcode-smoke ALL PASS(修: openLedger 无默认项目时 projectSlug 退回 basename(cwd) — 否则 detector `listActiveLessons("")` 装不到宿主按 cwd 名插的 scope 教训; smoke `task list` 正则随跨项目分组格式改); dsh-smoke ALL PASS
