@@ -13,7 +13,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
-  type Lesson, listActiveLessons, factsForLoad, factsForLoadBudgeted, isLessonDormant,
+  type Lesson, listActiveLessons, listResidentLessons, factsForLoad, factsForLoadBudgeted, isLessonDormant,
   searchFacts, retainFact, archiveFact, settleFact,
   resolveConflict, diaryRecent, updateDiaryOutcome, stats, writeDiary, writeDiaryEntry, updateDiary, mergeDiary, localTimeOf,
   type DiaryRow, bumpLessonCounter,
@@ -181,10 +181,19 @@ function buildOpenSection(): string | null {
       for (const d of list) parts.push(`  - ${localTimeOf(d.ts)} ${d.title}${d.outcome ? ` — ${d.outcome}` : ""}${TL.projectId == null && d.project_id != null ? ` [${TL.projectName(d.project_id)}]` : ""}`);
     }
   }
+  // 常驻教训(T273): 无可靠命令触发面的行为教训全文常驻(用户钉住, 不休眠; 剔出索引防双载)
+  // 装载段每 run 重建(before_agent_start), 压缩后下一 run 自动重注入, 无需单独压缩钩子
+  const resident = listResidentLessons(sessionSlug);
+  if (resident.length) {
+    parts.push("[常驻教训 — 每轮装载, 不等触发]");
+    for (const l of resident) {
+      parts.push(`- ${l.id} ${l.title}: ${(l.advice ?? "").replace(/\s+/g, " ").trim().slice(0, 200)}`);
+    }
+  }
   // 索引只列高危 + 本项目教训(2026-11-30): 通用教训每会话全量装载约 800 字且过半与 AGENTS.md 规则重复; 一般教训仅命中时注入
   // M11 休眠: 高命中零失败且 30 天无犯错的教训退出索引(规则命中/硬闸/advisor 不受影响, 记 failure 即苏醒)
   const lessons = listActiveLessons(sessionSlug)
-    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l));
+    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l) && !l.resident);
   if (lessons.length) {
     parts.push("[教训索引(高危+本项目) — 完整教训在错误发生时自动注入, 勿凭索引自行猜测内容]");
     for (const l of lessons) {
@@ -548,17 +557,22 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "memorize-lesson",
     label: "Memorize Lesson",
-    description: "被用户纠正/发现自身反复犯错模式时, 当场起草一条教训(→pending 待人工审批, /memory lessons --pending 查看+approve)。这是教训库的主动写入口; keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径)供规则层本地命中。",
+    description: "起草教训入库。用户当场明确令写时传 user_initiated=true→直接 active 生效;agent 自纠起草默认 false→pending 待人工审批(/memory lessons --pending 查看+approve)。keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径)供规则层本地命中。",
     parameters: Type.Object({
       title: Type.String({ description: "教训标题(一句话, 如 'sed -i 脚本改文件')" }),
       advice: Type.String({ description: "可执行指令, ≤3 行" }),
       severity: Type.Optional(Type.String({ description: "low|medium|high(agent 起草上限 high)" })),
       keywords: Type.Optional(Type.Array(Type.String(), { description: "触发关键词数组, 如 ['svn delete','生产库']" })),
+      user_initiated: Type.Optional(Type.Boolean({ description: "用户当场明示令写教训(如说'写一个教训')时 true,直接 active;agent 自纠默认 false,走 pending 审批" })),
     }),
     async execute(_id, params) {
       if (!sessionSlug) return { content: [{ type: "text", text: "Error: 会话未初始化" }], details: {} };
-      const id = insertLessonDraft(params.title.slice(0, 80), params.advice, params.severity ?? "medium", sessionSlug, buildDetectorJson(params.keywords));
-      return { content: [{ type: "text", text: `已起草教训 ${id}(pending 待审批): ${params.title}\n审批: /memory lessons --pending 查看, /memory approve ${id}` }], details: {} };
+      const origin = params.user_initiated ? "user" : "advisor";
+      const id = insertLessonDraft(params.title.slice(0, 80), params.advice, params.severity ?? "medium", sessionSlug, buildDetectorJson(params.keywords), origin);
+      const tail = origin === "user"
+        ? `已写入教训 ${id}(active, 直接生效): ${params.title}`
+        : `已起草教训 ${id}(pending 待审批): ${params.title}\n审批: /memory lessons --pending 查看, /memory approve ${id}`;
+      return { content: [{ type: "text", text: tail }], details: {} };
     },
   });
 

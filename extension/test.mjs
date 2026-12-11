@@ -7,7 +7,7 @@
 import {
   settleFact, resolveConflict, retainFact, applyConsolidation, factsForLoad, factsForLoadBudgeted,
   isLessonDormant, consolidateDue,
-  getFactsDb, getLessonsDb, insertLessonDraft, getLesson, setLessonStatus, archiveFact, writeDiary, writeDiaryEntry, buildDetectorJson,
+  getFactsDb, getLessonsDb, insertLessonDraft, getLesson, setLessonStatus, setLessonResident, listResidentLessons, archiveFact, writeDiary, writeDiaryEntry, buildDetectorJson,
   logReminder, listReminders, feedbackRecent, reminderStats,
 } from "./db.ts";
 import { applyAdvisorResult, dropDuplicateHits, sanitizeNotes } from "./advisor.ts";
@@ -131,15 +131,22 @@ ok(turnHits.has("l:sed-perl-file-edit"), "noteToolStart: sed -i 命令→turnHit
 resetDetector();
 
 // ---- 2026-11-30 规则段收窄(本会话实证的假阳性) ----
+// consecutive-edit 已归档(2026-12-11 用户拍板去除): 状态机仍内置, 测试临时激活真实行验证, finally 恢复原状态
 const TA = `/tmp/__cm_t_${Date.now()}_a.txt`, TB = `/tmp/__cm_t_${Date.now()}_b.txt`;
-noteToolStart("edit", { path: TA }); noteToolStart("edit", { path: TB }); noteToolStart("edit", { path: TA });
-ok(!turnHits.has("l:consecutive-edit"), "consecutive-edit 按文件计数: 两个文件交替各改不足 3 次 → 不命中");
-turnHits.clear();
-noteToolStart("edit", { path: TA });
-ok(turnHits.has("l:consecutive-edit") && /连续第3次/.test(hitTriggers.get("l:consecutive-edit") ?? ""), "consecutive-edit: 同一文件连续第 3 次编辑命中, 触发摘要带路径与次数");
-noteToolStart("read", { path: TA }); turnHits.clear();
-noteToolStart("edit", { path: TA });
-ok(!turnHits.has("l:consecutive-edit"), "consecutive-edit: read 该文件后计数清零");
+const ceStatus = getLesson("l:consecutive-edit")?.status ?? null;
+if (ceStatus) setLessonStatus("l:consecutive-edit", "active");
+try {
+  noteToolStart("edit", { path: TA }); noteToolStart("edit", { path: TB }); noteToolStart("edit", { path: TA });
+  ok(!turnHits.has("l:consecutive-edit"), "consecutive-edit 按文件计数: 两个文件交替各改不足 3 次 → 不命中");
+  turnHits.clear();
+  noteToolStart("edit", { path: TA });
+  ok(turnHits.has("l:consecutive-edit") && /连续第3次/.test(hitTriggers.get("l:consecutive-edit") ?? ""), "consecutive-edit: 同一文件连续第 3 次编辑命中, 触发摘要带路径与次数");
+  noteToolStart("read", { path: TA }); turnHits.clear();
+  noteToolStart("edit", { path: TA });
+  ok(!turnHits.has("l:consecutive-edit"), "consecutive-edit: read 该文件后计数清零");
+} finally {
+  if (ceStatus && ceStatus !== "active") setLessonStatus("l:consecutive-edit", ceStatus);
+}
 resetDetector();
 noteToolStart("write", { path: TA });
 ok(!turnHits.has("l:edit-before-read"), "edit-before-read: 新建文件不命中");
@@ -336,6 +343,13 @@ ok(budgeted.list[0]?.id === fb2.id, "预算: 最新一条必收(即便超预算)
 ok(budgeted.list.length === 1 && budgeted.hidden >= 2 && !budgeted.list.some((f) => f.id === fb1.id || f.id === fb3.id), "预算: 首条吃满预算后截断, 本 scope 更旧两条出局");
 ok(factsForLoadBudgeted(SC, 999999).hidden === 0, "预算: 预算足够时零隐藏");
 
+// 来源分流(T277): 用户令写直接 active; agent 自纠默认 pending 待审批
+getLessonsDb().prepare("DELETE FROM lessons WHERE scope=?").run(SC);
+const lu = insertLessonDraft("用户令写探针", "用户令写指令", "medium", SC, null, "user");
+ok(getLesson(lu)?.status === "active" && getLesson(lu)?.origin === "user", "来源分流: user 令写直接 active+origin 如实标注");
+const la = insertLessonDraft("自纠探针", "自纠指令", "medium", SC, null);
+ok(getLesson(la)?.status === "pending" && getLesson(la)?.origin === "advisor", "来源分流: 缺省(agent 自纠)仍 pending 待审批");
+
 // 休眠: hit≥20 零失败 30 天无犯错 → true; failure/critical/新锚点 → false
 getLessonsDb().prepare("DELETE FROM lessons WHERE scope=?").run(SC);
 const dorm = insertLessonDraft("休眠探针", "探针指令", "high", SC, null);
@@ -350,6 +364,17 @@ setL(dorm, { hit: 25, failure: 1, recall: 0 }, iso(40 * 86400_000), iso(40 * 864
 ok(isLessonDormant(L(dorm)) === false, "休眠: 有失败记录(failure=1) → 苏醒");
 setL(dorm, { hit: 25, failure: 0, recall: 0 }, null, iso(40 * 86400_000), "critical");
 ok(isLessonDormant(L(dorm)) === false, "休眠: critical 永不休眠");
+
+// 常驻模式(T273): 开关往返 + 装载命中 + 休眠豁免
+const res = insertLessonDraft("常驻探针", "常驻指令", "medium", SC, null);
+setLessonStatus(res, "active");
+setL(res, { hit: 25, failure: 0, recall: 0 }, null, iso(40 * 86400_000), "medium");
+ok(isLessonDormant(L(res)) === true, "常驻: 满足休眠条件的锚点(用于验证豁免取装载而非休眠判断)");
+setLessonResident(res, true);
+ok(getLesson(res)?.resident === true, "常驻: 开");
+ok(listResidentLessons(SC).some((l) => l.id === res && l.advice === "常驻指令"), "常驻: 装载命中(含全文, 休眠条件不拦截)");
+setLessonResident(res, false);
+ok(!listResidentLessons(SC).some((l) => l.id === res), "常驻: 关闭后退出装载");
 setL(dorm, { hit: 25, failure: 0, recall: 0 }, null, iso(3 * 86400_000), "high");
 ok(isLessonDormant(L(dorm)) === false, "休眠: 新建教训(created_at 3 天前) → 不休眠");
 setL(dorm, { hit: 5, failure: 0, recall: 0 }, null, iso(40 * 86400_000), "high");

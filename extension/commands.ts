@@ -4,7 +4,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  listActiveLessons, listLessonsByStatus, getLesson, setLessonStatus, bumpLessonCounter, isLessonDormant,
+  listActiveLessons, listLessonsByStatus, listResidentLessons, getLesson, setLessonStatus, setLessonResident, bumpLessonCounter, isLessonDormant,
   factsForLoad, searchFacts, searchLessons, resolveConflict, listConflicts, applyConsolidation,
   stats, getFactsDb, now, writeFailureLog, insertLessonDraft, writeDiaryEntry, updateDiary, mergeDiary, diaryRecent, localTimeOf, listReminders, feedbackRecent,
 } from "./db.ts";
@@ -48,7 +48,7 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
 
   // ---- /memory 命令族 ----
   pi.registerCommand("memory", {
-    description: "carliber-memory: /memory facts|diary|project|worklog|lessons|lesson|search|approve|reject|resolve|consolidate|dormancy|log|noise|useful|stats",
+    description: "carliber-memory: /memory facts|diary|project|worklog|lessons|lesson|search|approve|reject|resident|resolve|consolidate|dormancy|log|noise|useful|stats",
     handler: async (argsStr, ctx) => {
       const c = ctx as unknown as Ctx;
       const notify = (msg: string) => { if (c.hasUI) c.ui.notify(msg, "info"); };
@@ -195,6 +195,13 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
           notify(`${l.id} → ${cmd === "approve" ? "active" : "archived"}`);
           break;
         }
+        case "resident": {
+          const l = rest[0] ? getLesson(rest[0]) : undefined;
+          if (!l) { notify(`无此教训: ${rest[0]}`); break; }
+          setLessonResident(l.id, !l.resident);
+          notify(`${l.id} 常驻=${!l.resident ? "开(每轮装载全文)" : "关(回命中触发)"}`);
+          break;
+        }
         case "resolve": {
           const rows = listConflicts(slug);
           const pick = rest[0];
@@ -246,7 +253,7 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
         }
         case "stats":
         default: {
-          if (cmd && cmd !== "stats") { notify("用法: /memory facts|diary [add|edit|merge|list]|project [list|add|rm]|worklog|lessons|lesson|search|approve|reject|resolve|consolidate|dormancy|log [N] [all]|noise [N]|useful [N]|stats"); break; }
+          if (cmd && cmd !== "stats") { notify("用法: /memory facts|diary [add|edit|merge|list]|project [list|add|rm]|worklog|lessons|lesson|search|approve|reject|resident|resolve|consolidate|dormancy|log [N] [all]|noise [N]|useful [N]|stats"); break; }
           notify(JSON.stringify(stats(), null, 2));
           break;
         }

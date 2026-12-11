@@ -35,6 +35,7 @@ CREATE TABLE lessons (
   scope TEXT NOT NULL,           -- 'global' | '<project-slug>'
   counters_json TEXT,            -- {hit, failure, recall}; failure 纯统计, 不参与级别判定
   last_failure_at TEXT,          -- 最后犯错时间; 长期不涨=休眠信号(M11 已实现: isLessonDormant 裁装载索引)
+  resident INTEGER DEFAULT 0,    -- 常驻模式(T273): 1=行为教训全文每轮装载(用户钉住, 不休眠/剔出索引防双载), /memory resident <id> 切换
   created_at TEXT, updated_at TEXT
 );
 CREATE TABLE failure_log (       -- 犯错事件审计: failure 由此派生, 证据可回查
@@ -105,7 +106,7 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
   │         去重: 会话内已注入 id 集合(压缩后清空重注)
   │
   └ 3.注入  nextTurn(默认, L1-L3) / steer(仅 L4/L5, 不限次, M6 才启用)
-            开场: 系统性拼段(项目记忆[facts+diary] + 任务台账 + 教训索引[仅高危+本项目; 一般教训命中时才注入全文])
+            开场: 系统性拼段(项目记忆[facts+diary] + 任务台账 + 常驻教训[resident=1 全文, 每轮重建, 无可靠命令触发面的行为教训] + 教训索引[仅高危+本项目; 一般教训命中时才注入全文])
 ```
 
 ## 2.5 提醒分级(L0–L6): 检测能力决定干预上限

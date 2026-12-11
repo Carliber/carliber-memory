@@ -27,6 +27,7 @@ export function getLessonsDb(): DatabaseSync {
     mkdirSync(STATE_DIR, { recursive: true });
     lessonsDb = open(LESSONS_PATH);
     ensureLogTables();
+    try { lessonsDb.exec("ALTER TABLE lessons ADD COLUMN resident INTEGER DEFAULT 0"); } catch { /* 列已存在(常驻模式 T273) */ }
   }
   return lessonsDb;
 }
@@ -65,6 +66,7 @@ export interface Lesson {
   counters: { hit: number; failure: number; recall: number };
   last_failure_at: string | null;
   created_at: string;
+  resident: boolean;
 }
 
 function rowToLesson(r: Record<string, unknown>): Lesson {
@@ -76,6 +78,7 @@ function rowToLesson(r: Record<string, unknown>): Lesson {
     id: String(r.id), title: String(r.title), advice: r.advice ? String(r.advice) : null,
     severity: String(r.severity ?? "medium"), detector, status: String(r.status),
     origin: r.origin ? String(r.origin) : null, scope: String(r.scope),
+    resident: !!r.resident,
     counters, last_failure_at: r.last_failure_at ? String(r.last_failure_at) : null,
     created_at: String(r.created_at ?? ""),
   };
@@ -86,6 +89,17 @@ export function listActiveLessons(scope: string): Lesson[] {
   return (getLessonsDb()
     .prepare("SELECT * FROM lessons WHERE status = 'active' AND scope IN ('global', ?) ORDER BY id")
     .all(scope) as unknown as Record<string, unknown>[]).map(rowToLesson);
+}
+
+/** 常驻教训(T273): 用户钉住的行为教训, 每轮装载不等触发, 不参与休眠; advice 全文入装载段 */
+export function listResidentLessons(scope: string, limit = 12): Lesson[] {
+  return (getLessonsDb()
+    .prepare("SELECT * FROM lessons WHERE status = 'active' AND resident = 1 AND scope IN ('global', ?) ORDER BY updated_at DESC LIMIT ?")
+    .all(scope, limit) as unknown as Record<string, unknown>[]).map(rowToLesson);
+}
+
+export function setLessonResident(id: string, resident: boolean): void {
+  getLessonsDb().prepare("UPDATE lessons SET resident = ?, updated_at = ? WHERE id = ?").run(resident ? 1 : 0, now(), id);
 }
 
 // ---------- 教训休眠(M11, MemoryBank 衰减式): 只裁装载索引; 规则命中/硬闸/advisor 全不受影响 ----------
@@ -399,12 +413,14 @@ export function findDraftDuplicate(title: string, detectorJson: string | null, s
 }
 
 /** advisor 起草教训 → pending(必审批); severity 上限 high(无 critical 起草权), origin=advisor */
-export function insertLessonDraft(title: string, advice: string, severity: string, scope: string, detectorJson: string | null = null): string {
+/** origin=advisor→pending 待审批; origin=user(用户当场令写)→直接 active 生效 */
+export function insertLessonDraft(title: string, advice: string, severity: string, scope: string, detectorJson: string | null = null, origin: "advisor" | "user" = "advisor"): string {
   const sev = ["low", "medium", "high"].includes(severity) ? severity : "medium";
   const id = `l:draft-${now().replace(/[-:TZ.]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 5)}`;
+  const status = origin === "user" ? "active" : "pending";
   getLessonsDb()
-    .prepare("INSERT INTO lessons(id, title, advice, severity, detector_json, status, origin, scope, counters_json, created_at, updated_at) VALUES (?,?,?,?,?,'pending','advisor',?,'{\"hit\":0,\"failure\":0,\"recall\":0}',?,?)")
-    .run(id, title, advice, sev, detectorJson, scope, now(), now());
+    .prepare("INSERT INTO lessons(id, title, advice, severity, detector_json, status, origin, scope, counters_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    .run(id, title, advice, sev, detectorJson, status, origin, scope, '{"hit":0,"failure":0,"recall":0}', now(), now());
   return id;
 }
 
