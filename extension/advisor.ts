@@ -90,16 +90,68 @@ function extractJson(text: string): AdvisorResult | null {
   return { notes: notes as AdvisorNote[], drafts: drafts as AdvisorDraft[], counters: counters as AdvisorCounter[] };
 }
 
-/** 拨号: 返回解析后的结构; 抛错=失败(计一次)。A3: 67 qwen4 判别主力, 失败即抛→3 败停用链接管, 规则段纯判别兜底 */
+// A3b(2026-12-16): 本地纯判别兜底 — transformers.js bge-reranker-base q8(280MB 离线, ~/.local/share/carliber-memory/models/)
+// 67 qwen4 不可达时接管判别(仅 lesson-hit, 无 drafts); 本地也不可用才抛错走 3 败停用链
+const LOCAL_RERANK_THRESHOLD = -1.0; // bge logit 阈值(实测: 命中 -0.69, 无关 -3 以下)
+let localReranker: { tokenizer: unknown; model: unknown } | null | undefined; // undefined=未加载, null=不可用
+async function getLocalReranker() {
+  if (localReranker !== undefined) return localReranker;
+  try {
+    const { AutoTokenizer, AutoModel } = await import("@huggingface/transformers");
+    const dir = join(homedir(), ".local", "share", "carliber-memory", "models", "bge-reranker-base");
+    const tokenizer = await AutoTokenizer.from_pretrained(dir, { local_files_only: true });
+    const model = await AutoModel.from_pretrained(dir, { dtype: "q8", local_files_only: true });
+    localReranker = { tokenizer, model };
+  } catch {
+    localReranker = null;
+  }
+  return localReranker;
+}
+
+/** 本地 bge 纯判别: 行为序列×全量 active 教训逐对打分, 过阈值生成 lesson-hit(规则段已检出的去重) */
+async function localRerankLessons(input: AdvisorInput): Promise<AdvisorResult | null> {
+  const rer = await getLocalReranker();
+  if (!rer) return null;
+  const lessons = listActiveLessons(input.projectSlug);
+  const query = input.turnActions.join("\n");
+  if (!lessons.length || !query) return { notes: [], drafts: [], counters: [] };
+  const t = rer.tokenizer as { (a: string, b: { text_pair: string; padding: boolean; truncation: boolean }): unknown };
+  const m = rer.model as { (inputs: unknown): Promise<{ logits: { data: Float32Array } }> };
+  const notes: AdvisorNote[] = [];
+  const counters: AdvisorCounter[] = [];
+  for (const l of lessons) {
+    if (input.detectorHits.includes(l.id)) continue;
+    const doc = `${l.title}: ${(l.advice ?? "").replace(/\s+/g, " ").slice(0, 120)}`;
+    try {
+      const inputs = t(query, { text_pair: doc, padding: true, truncation: true });
+      const out = await m(inputs);
+      const v = out.logits.data[0];
+      if (v > LOCAL_RERANK_THRESHOLD) {
+        notes.push({ severity: l.severity, kind: "lesson-hit", text: `本地判别命中: ${l.title}`, lessonId: l.id });
+        counters.push({ id: l.id, field: "hit", delta: 1 });
+      }
+    } catch { /* 单条失败跳过, 不影响整体 */ }
+  }
+  return { notes, drafts: [], counters };
+}
+
+/** 拨号: 返回解析后的结构; 抛错=失败(计一次)。A3: 67 qwen4 判别主力, 失败→本地 bge 纯判别兜底, 均败才抛→3 败停用链 */
 export async function callAdvisor(input: AdvisorInput): Promise<AdvisorResult> {
   const lessons = listActiveLessons(input.projectSlug);
   const lessonIndex = lessons.map((l: Lesson) => `- ${l.id} [${l.severity}] ${l.title}`).join("\n") || "(无)";
   const user = `【教训索引】\n${lessonIndex}\n\n【本会话接手任务】\n${input.sessionTaskLines.join("\n") || "(本会话未接手任务; 本轮工作以用户当场指令为准)"}\n【项目排队任务】${input.queuedCount} 条(未接手, 不属于本轮范围)\n\n【本轮行为序列(元数据)】\n${input.turnActions.join("\n") || "(无工具调用)"}\n\n【规则段已检出】\n${input.detectorHits.length ? input.detectorHits.join(", ") : "(无)"}`;
-  return loggedCall("advisor", { actions: input.turnActions.length, hits: input.detectorHits.length, tasks: input.sessionTaskLines.length, channel: "q4" }, async () => {
-    const text = await q4Chat(ADVISOR_PROMPT, user, 500);
-    const parsed = extractJson(text);
-    if (!parsed) throw new Error(`JSON 解析失败: ${text.slice(0, 120)}`);
-    return parsed;
+  return loggedCall("advisor", { actions: input.turnActions.length, hits: input.detectorHits.length, tasks: input.sessionTaskLines.length, channel: "q4-then-local-rerank" }, async () => {
+    try {
+      const text = await q4Chat(ADVISOR_PROMPT, user, 500);
+      const parsed = extractJson(text);
+      if (!parsed) throw new Error(`JSON 解析失败: ${text.slice(0, 120)}`);
+      return parsed;
+    } catch {
+      // A3b: 67 不可达/超时/烂 JSON → 本地 bge 纯判别兜底(零网络); 本地也不可用才抛错走停用链
+      const local = await localRerankLessons(input);
+      if (local) return local;
+      throw new Error("67 拨号失败且本地判别器不可用");
+    }
   });
 }
 

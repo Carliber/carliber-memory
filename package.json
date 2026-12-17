@@ -10,10 +10,20 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["dsh-plugin", "extension", "locale", "icon.svg", "cordis.patch.yml", "docs"],
+  "files": [
+    "dsh-plugin",
+    "extension",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "docs"
+  ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2"
   }
 }
