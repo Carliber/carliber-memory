@@ -25,6 +25,6 @@ Agent 认知存储 pi 扩展: 教训/事实/日记/任务台账三库 + 读写�
 ## 关键纪律
 
 - glm 拨号必 `thinking:{type:"disabled"}` 且 max_tokens≥200(reasoning 前缀吃 token)
-- 教训必审批(draft→pending→approve), fact 免审
+- 教训预审分流(A2: advisor 起草 high 危/裸泛词 pattern→pending 人审, 其余直接 active; pending 攒≥5 条或 24h 装载段自动报清单), fact 免审
 - 数据库在 `~/.local/state/carliber-memory/`, 不入版本控制; ZCode hook 逐事件起进程, 会话状态(detector 快照+注入队列)落 `STATE_DIR/zcode/<session_id>.json`, 经 detector.ts 的 snapshot/restore 跨进程传递
 - ZCode 内置记忆(`~/.zcode/cli/memories/`, 客户端专属)与三库职能重叠, 插件验证通过后应关闭(memoryEnabled=false); 插件永不写该目录

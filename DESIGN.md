@@ -192,9 +192,9 @@ lessons.db 两张流水表, 每条注入/每次拨号各落一行(纯本地, 零
        + 本会话接手的任务清单 + 项目排队任务数(M8: 排队/他人任务不属于本轮范围, 不据此判漂移; 原把排队任务当活跃任务喂入致误报)
        **脱敏红线: 审查输入永不含文件内容/代码段/凭据**——只给元数据
 输出:  { notes: [{severity, kind: lesson-hit|drift, text, lessonId?}],
-         drafts: [{title, advice, severity?, keywords?}],  // 教训起草→pending 审批; keywords→argsRegex detector(转义 alternation, 规则段本地命中), 缺省=语义层教训; M8 起草查重: 同触发词或标题二元组 Jaccard≥0.6 视为已有, 跳过不堆待审队列
+         drafts: [{title, advice, severity?, keywords?}],  // 教训起草→预审分流(A2: high 危或裸泛词 pattern→pending 人审, 其余直接 active); keywords→argsRegex detector(转义 alternation, 规则段本地命中), 缺省=语义层教训; M8 起草查重: 同触发词或标题二元组 Jaccard≥0.6 视为已有, 跳过不堆待审队列
          counters: [{id, field, delta}] }
-落库:  counters 自动应用; drafts → pending(教训必审批); notes → 读管线仲裁后注入
+落库:  counters 自动应用; drafts → 预审分流(A2); notes → 读管线仲裁后注入。pending 攒≥5 条或最老≥24h, 装载段自动报清单(上限 10 行+溢出提示)
 ```
 
 **任务末沉淀拨号**(任务 done/settle 钩子, 单次): 输入=任务全程摘要+已装载相关 facts, 输出=新 facts 候选(去重/更新/矛盾同 §2.7①)+ diary 一行(模板拼, 零拨号顺带写)。

@@ -120,6 +120,18 @@ export function listLessonsByStatus(status: string): Lesson[] {
     .all(status) as unknown as Record<string, unknown>[]).map(rowToLesson);
 }
 
+/** A2 攒账报告: pending 摘要(id+标题+滞留小时), 装载段判断 ≥5 条或 ≥24h 时主动报给用户 */
+export function listPendingBrief(scope: string): Array<{ id: string; title: string; ageHours: number }> {
+  const rows = getLessonsDb()
+    .prepare("SELECT id, title, created_at FROM lessons WHERE status = 'pending' AND scope IN (?, 'global') ORDER BY id")
+    .all(scope) as unknown as Array<{ id: string; title: string; created_at: string }>;
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    ageHours: r.created_at ? Math.floor((Date.now() - Date.parse(r.created_at)) / 3600_000) : 0,
+  }));
+}
+
 export function getLesson(id: string): Lesson | undefined {
   const r = getLessonsDb().prepare("SELECT * FROM lessons WHERE id = ?").get(id) as unknown as Record<string, unknown> | undefined;
   return r ? rowToLesson(r) : undefined;
@@ -412,12 +424,28 @@ export function findDraftDuplicate(title: string, detectorJson: string | null, s
   return null;
 }
 
-/** advisor 起草教训 → pending(必审批); severity 上限 high(无 critical 起草权), origin=advisor */
-/** origin=advisor→pending 待审批; origin=user(用户当场令写)→直接 active 生效 */
+/** advisor 起草教训 → 预审分流(A2: 2026-12-16); severity 上限 high(无 critical 起草权) */
+/** 分流规则: origin=user → 直接 active; advisor+severity=high 或 pattern 含裸泛词 → pending 人审; 其余(精准 detector/语义层) → 直接 active */
+/** 泛词判定: pattern 的单个 alternation 项完全等于高频裸词(write/read/cp/ssh…) — 会误触海量日常调用 */
+const VAGUE_TOKENS = new Set(["write", "read", "edit", "file", "backup", "data", "tmp", "test", "cp", "ssh", "rm", "python3", "python", "grep", "find", "ls", "cat", "mv", "mkdir", "touch", "原型", "大屏", "透明", "待拍板"]);
+export function isVaguePattern(detectorJson: string | null): boolean {
+  if (!detectorJson) return false; // 语义层教训(无 detector): 审查者检索把关, 不算泛
+  try {
+    const pat = JSON.parse(detectorJson)?.pattern;
+    if (typeof pat !== "string" || !pat) return false;
+    return pat.split("|").map((s: string) => s.trim()).some((tok: string) => VAGUE_TOKENS.has(tok));
+  } catch {
+    return false;
+  }
+}
+
 export function insertLessonDraft(title: string, advice: string, severity: string, scope: string, detectorJson: string | null = null, origin: "advisor" | "user" = "advisor"): string {
   const sev = ["low", "medium", "high"].includes(severity) ? severity : "medium";
   const id = `l:draft-${now().replace(/[-:TZ.]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 5)}`;
-  const status = origin === "user" ? "active" : "pending";
+  // A2 分流: 用户令写→active; advisor 起草 high 危或泛词→pending 人审; 其余 agent 自批直接生效
+  const status = origin === "user" ? "active"
+    : origin === "advisor" && (sev === "high" || isVaguePattern(detectorJson)) ? "pending"
+    : "active";
   getLessonsDb()
     .prepare("INSERT INTO lessons(id, title, advice, severity, detector_json, status, origin, scope, counters_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
     .run(id, title, advice, sev, detectorJson, status, origin, scope, '{"hit":0,"failure":0,"recall":0}', now(), now());

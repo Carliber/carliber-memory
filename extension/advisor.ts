@@ -5,7 +5,7 @@
  *   本轮工具序列 + 读管线已检出教训 + 活跃任务清单 + 已装载教训索引
  * 输出(严格 JSON): { notes, drafts, counters }
  *   notes → 读管线仲裁后注入(nextTurn, L2/L3 标头)
- *   drafts → lessons 表 pending(必审批, severity 上限 high)
+ *   drafts → lessons 表预审分流(A2: high 危/裸泛词 pattern → pending 人审, 其余直接 active; severity 上限 high)
  *   counters → 自动应用(failure 同步写 failure_log)
  * 失败: 连续 3 次停用本会话; 单次超时 25s 丢当轮(宁缺勿乱)
  */
@@ -69,7 +69,7 @@ export async function callAdvisor(input: AdvisorInput): Promise<AdvisorResult> {
   });
 }
 
-/** 落库: counters 自动应用(failure 同步写 failure_log); drafts → pending(同触发词/近似标题不重复起草); 返回 draft id 供通知 */
+/** 落库: counters 自动应用(failure 同步写 failure_log); drafts → 预审分流(A2: high/泛词→pending, 其余→active; 同触发词/近似标题不重复起草); 返回 draft id 供通知 */
 export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { appliedCounters: number; draftIds: string[]; failures: string[]; skipped: Array<{ title: string; dupOf: string }> } {
   const failures: string[] = [];
   let appliedCounters = 0;

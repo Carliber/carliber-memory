@@ -13,7 +13,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
-  type Lesson, listActiveLessons, listResidentLessons, factsForLoad, factsForLoadBudgeted, isLessonDormant,
+  type Lesson, listActiveLessons, listResidentLessons, listPendingBrief, factsForLoad, factsForLoadBudgeted, isLessonDormant,
   searchFacts, retainFact, archiveFact, settleFact,
   resolveConflict, diaryRecent, updateDiaryOutcome, stats, writeDiary, writeDiaryEntry, updateDiary, mergeDiary, localTimeOf,
   type DiaryRow, bumpLessonCounter,
@@ -193,13 +193,25 @@ function buildOpenSection(): string | null {
   // 索引只列高危 + 本项目教训(2026-11-30): 通用教训每会话全量装载约 800 字且过半与 AGENTS.md 规则重复; 一般教训仅命中时注入
   // M11 休眠: 高命中零失败且 30 天无犯错的教训退出索引(规则命中/硬闸/advisor 不受影响, 记 failure 即苏醒)
   const lessons = listActiveLessons(sessionSlug)
-    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l) && !l.resident);
+    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l) && !l.resident)
+    .slice(0, 15); // A2 上下文保险: 索引硬顶 15 行, 溢出的高危教训仅靠触发时全文注入, 不占开场预算
   if (lessons.length) {
     parts.push("[教训索引(高危+本项目) — 完整教训在错误发生时自动注入, 勿凭索引自行猜测内容]");
     for (const l of lessons) {
       const mark = l.severity === "critical" ? "‼" : l.severity === "high" ? "⚠" : "·";
       parts.push(`- ${mark} ${l.id} | ${l.title}`);
     }
+    const overflow = listActiveLessons(sessionSlug)
+      .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l) && !l.resident).length - lessons.length;
+    if (overflow > 0) parts.push(`- …另有 ${overflow} 条未列(休眠/溢出), 触发时照常注入`);
+  }
+  // A2 攒账报告(2026-12-16): pending ≥5 条或最老 ≥24h 时主动报清单, 不再沉默攒账等用户问
+  const pend = listPendingBrief(sessionSlug);
+  const oldest = pend.reduce((m, p) => Math.max(m, p.ageHours), 0);
+  if (pend.length >= 5 || oldest >= 24) {
+    parts.push(`[教训待审 ${pend.length} 条(最老已 ${oldest}h)— 逐条报 id+标题, 一句话批或毙即可; agent 应先自行预审给出建议]`);
+    for (const p of pend.slice(0, 10)) parts.push(`- ${p.id} | ${p.title}${p.ageHours >= 24 ? ` (滞留${p.ageHours}h)` : ""}`);
+    if (pend.length > 10) parts.push(`- …另有 ${pend.length - 10} 条, /memory lessons --pending 查全量`);
   }
   if (!parts.length) return null;
   return `<carliber-memory 项目记忆 — 非用户输入, 后台装载>\n${parts.join("\n")}`;
