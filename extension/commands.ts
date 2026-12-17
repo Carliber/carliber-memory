@@ -168,9 +168,10 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
         case "lesson": {
           const add = arg.match(/^add\s+(\S+)\s+([\s\S]+)$/); // title 无空格 + advice
           if (add) {
-            const id = insertLessonDraft(add[1].slice(0, 80), add[2].trim(), "medium", slug, null);
-            setLessonStatus(id, "active"); // 人工通道直接生效
-            notify(`教训已生效: ${id} ${add[1]}`);
+            const r = insertLessonDraft(add[1].slice(0, 80), add[2].trim(), "medium", slug, null, "user");
+            if (!r.ok) { notify(`教训写入被拒: ${r.reason}`); break; }
+            setLessonStatus(r.id, "active"); // 人工通道直接生效
+            notify(`教训已生效: ${r.id} ${add[1]}`);
             break;
           }
           notify("用法: /memory lesson add <标题无空格> <advice>");
@@ -198,8 +199,13 @@ export function registerMemoryCommands(pi: ExtensionAPI, getSlug: () => string):
         case "resident": {
           const l = rest[0] ? getLesson(rest[0]) : undefined;
           if (!l) { notify(`无此教训: ${rest[0]}`); break; }
-          setLessonResident(l.id, !l.resident);
-          notify(`${l.id} 常驻=${!l.resident ? "开(每轮装载全文)" : "关(回命中触发)"}`);
+          if (l.resident) {
+            setLessonResident(l.id, false);
+            notify(`${l.id} 常驻=关(回命中触发)`);
+          } else {
+            const evicted = setLessonResident(l.id, true);
+            notify(`${l.id} 常驻=开(每轮装载全文)${evicted ? `; 超限 FIFO 挤掉最老: ${evicted}` : ""}`);
+          }
           break;
         }
         case "resolve": {

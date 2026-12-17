@@ -1,18 +1,26 @@
 /**
- * carliber-memory DB — lessons.db + facts.db 封装
- * 目录 ~/.local/state/carliber-memory/, 表结构见项目 DESIGN.md §1
+ * carliber-memory DB — facts.db 封装 + lessons 域 re-export
+ * 教训存储/门禁/分流/配额/日志已整体迁至 store.ts(lessons-v5, 2026-12-16); 本文件只保留 facts/diary, 并 re-export 教训 API 保持调用方兼容
  */
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, writeFileSync, readdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { STATE_DIR, getLessonsDb, now, localDateOf, reminderStats } from "./store.ts";
 
-/** 环境变量 CARLIBER_STATE_DIR 可重定向数据目录(pi 与 DSH 插件共用;缺省不变) */
-export const STATE_DIR = process.env.CARLIBER_STATE_DIR ?? join(homedir(), ".local", "state", "carliber-memory");
-const LESSONS_PATH = join(STATE_DIR, "lessons.db");
+export {
+  STATE_DIR, getLessonsDb, now,
+  type ArgsRegexDetector, type BuiltinDetector, type BuiltinName, type Detector, type Severity, type LessonStatus, type Lesson,
+  listActiveLessons, listLessonsByStatus, getLesson, searchLessons, listIndexLessons,
+  listResidentLessons, setLessonResident, RESIDENT_LIMIT, DORMANT_MIN_HITS, DORMANT_QUIET_DAYS, isLessonDormant,
+  setLessonStatus, bumpLessonCounter, writeFailureLog, injectionQuota,
+  listPendingBrief, pendingReportDue, PENDING_REPORT_COUNT, PENDING_REPORT_AGE_H,
+  buildDetectorJson, isVaguePattern, lessonGate, writeGateLog, resolveDraftStatus, insertLessonDraft, IRREVERSIBLE_RE,
+  type GateVerdict, type InsertResult, type PendingBrief,
+  logReminder, listReminders, feedbackRecent, logCall, localDateOf, reminderStats, lessonStats, type ReminderRow,
+} from "./store.ts";
+
 const FACTS_PATH = join(STATE_DIR, "facts.db");
-
-let lessonsDb: DatabaseSync | null = null;
 let factsDb: DatabaseSync | null = null;
 
 function open(path: string): DatabaseSync {
@@ -22,137 +30,13 @@ function open(path: string): DatabaseSync {
   return db;
 }
 
-export function getLessonsDb(): DatabaseSync {
-  if (!lessonsDb) {
-    mkdirSync(STATE_DIR, { recursive: true });
-    lessonsDb = open(LESSONS_PATH);
-    ensureLogTables();
-    try { lessonsDb.exec("ALTER TABLE lessons ADD COLUMN resident INTEGER DEFAULT 0"); } catch { /* 列已存在(常驻模式 T273) */ }
-  }
-  return lessonsDb;
-}
-
 export function getFactsDb(): DatabaseSync {
   if (!factsDb) {
     mkdirSync(STATE_DIR, { recursive: true });
     factsDb = open(FACTS_PATH);
-    try { factsDb.exec("ALTER TABLE facts ADD COLUMN supersedes_of TEXT"); } catch { /* 列已存在 */ } // conflict/update 组关联(旧库迁移)
+    try { factsDb.exec("ALTER TABLE facts ADD COLUMN supersedes_of TEXT"); } catch { /* 列已存在 */ }
   }
   return factsDb;
-}
-
-export function now(): string {
-  return new Date().toISOString();
-}
-
-// ---------- lessons ----------
-
-export interface ArgsRegexDetector { type: "argsRegex"; tools: string[]; pattern: string }
-export interface BuiltinDetector {
-  type: "builtin";
-  name: "edit-before-read" | "consecutive-edit" | "analysis-then-edit" | "no-task-ledger";
-}
-export type Detector = ArgsRegexDetector | BuiltinDetector | null;
-
-export interface Lesson {
-  id: string;
-  title: string;
-  advice: string | null;
-  severity: string;
-  detector: Detector;
-  status: string;
-  origin: string | null;
-  scope: string;
-  counters: { hit: number; failure: number; recall: number };
-  last_failure_at: string | null;
-  created_at: string;
-  resident: boolean;
-}
-
-function rowToLesson(r: Record<string, unknown>): Lesson {
-  let detector: Detector = null;
-  try { detector = r.detector_json ? JSON.parse(String(r.detector_json)) as Detector : null; } catch { detector = null; }
-  let counters = { hit: 0, failure: 0, recall: 0 };
-  try { counters = { ...counters, ...JSON.parse(String(r.counters_json ?? "{}")) }; } catch { /* 保留默认 */ }
-  return {
-    id: String(r.id), title: String(r.title), advice: r.advice ? String(r.advice) : null,
-    severity: String(r.severity ?? "medium"), detector, status: String(r.status),
-    origin: r.origin ? String(r.origin) : null, scope: String(r.scope),
-    resident: !!r.resident,
-    counters, last_failure_at: r.last_failure_at ? String(r.last_failure_at) : null,
-    created_at: String(r.created_at ?? ""),
-  };
-}
-
-/** status=active 且 scope 命中(global 或当前项目) */
-export function listActiveLessons(scope: string): Lesson[] {
-  return (getLessonsDb()
-    .prepare("SELECT * FROM lessons WHERE status = 'active' AND scope IN ('global', ?) ORDER BY id")
-    .all(scope) as unknown as Record<string, unknown>[]).map(rowToLesson);
-}
-
-/** 常驻教训(T273): 用户钉住的行为教训, 每轮装载不等触发, 不参与休眠; advice 全文入装载段 */
-export function listResidentLessons(scope: string, limit = 12): Lesson[] {
-  return (getLessonsDb()
-    .prepare("SELECT * FROM lessons WHERE status = 'active' AND resident = 1 AND scope IN ('global', ?) ORDER BY updated_at DESC LIMIT ?")
-    .all(scope, limit) as unknown as Record<string, unknown>[]).map(rowToLesson);
-}
-
-export function setLessonResident(id: string, resident: boolean): void {
-  getLessonsDb().prepare("UPDATE lessons SET resident = ?, updated_at = ? WHERE id = ?").run(resident ? 1 : 0, now(), id);
-}
-
-// ---------- 教训休眠(M11, MemoryBank 衰减式): 只裁装载索引; 规则命中/硬闸/advisor 全不受影响 ----------
-export const DORMANT_MIN_HITS = 20;
-export const DORMANT_QUIET_DAYS = 30;
-
-/** 高命中零失败且久无犯错的教训退出装载索引; 行为真发生仍会命中注入(自然苏醒), 记一次 failure 即立刻苏醒 */
-export function isLessonDormant(l: Lesson): boolean {
-  if (l.severity === "critical") return false; // 用户钉死的最 hot 层永不休眠
-  if ((l.counters.hit ?? 0) < DORMANT_MIN_HITS || (l.counters.failure ?? 0) !== 0) return false;
-  const anchor = l.last_failure_at || l.created_at;
-  return !!anchor && Date.now() - Date.parse(anchor) >= DORMANT_QUIET_DAYS * 86400_000;
-}
-
-export function listLessonsByStatus(status: string): Lesson[] {
-  return (getLessonsDb()
-    .prepare("SELECT * FROM lessons WHERE status = ? ORDER BY id")
-    .all(status) as unknown as Record<string, unknown>[]).map(rowToLesson);
-}
-
-/** A2 攒账报告: pending 摘要(id+标题+滞留小时), 装载段判断 ≥5 条或 ≥24h 时主动报给用户 */
-export function listPendingBrief(scope: string): Array<{ id: string; title: string; ageHours: number }> {
-  const rows = getLessonsDb()
-    .prepare("SELECT id, title, created_at FROM lessons WHERE status = 'pending' AND scope IN (?, 'global') ORDER BY id")
-    .all(scope) as unknown as Array<{ id: string; title: string; created_at: string }>;
-  return rows.map((r) => ({
-    id: r.id,
-    title: r.title,
-    ageHours: r.created_at ? Math.floor((Date.now() - Date.parse(r.created_at)) / 3600_000) : 0,
-  }));
-}
-
-export function getLesson(id: string): Lesson | undefined {
-  const r = getLessonsDb().prepare("SELECT * FROM lessons WHERE id = ?").get(id) as unknown as Record<string, unknown> | undefined;
-  return r ? rowToLesson(r) : undefined;
-}
-
-export function setLessonStatus(id: string, status: string): void {
-  getLessonsDb().prepare("UPDATE lessons SET status = ?, updated_at = ? WHERE id = ?").run(status, now(), id);
-}
-
-/** counters 计数 +1(field ∈ hit|failure|recall); failure 另记 last_failure_at */
-export function bumpLessonCounter(id: string, field: "hit" | "failure" | "recall"): void {
-  const l = getLesson(id);
-  if (!l) return;
-  l.counters[field] = (l.counters[field] ?? 0) + 1;
-  const sql = field === "failure"
-    ? "UPDATE lessons SET counters_json = ?, last_failure_at = ?, updated_at = ? WHERE id = ?"
-    : "UPDATE lessons SET counters_json = ?, updated_at = ? WHERE id = ?";
-  const args = field === "failure"
-    ? [JSON.stringify(l.counters), now(), now(), id]
-    : [JSON.stringify(l.counters), now(), id];
-  getLessonsDb().prepare(sql).run(...(args as [string, string, string] | [string, string, string, string]));
 }
 
 // ---------- facts ----------
@@ -208,12 +92,6 @@ export function searchFacts(kw: string): Fact[] {
   return (getFactsDb()
     .prepare("SELECT * FROM facts WHERE content LIKE ? ORDER BY scope, created_at")
     .all(`%${kw}%`) as unknown as Record<string, unknown>[]).map(rowToFact);
-}
-
-export function searchLessons(kw: string): Lesson[] {
-  return (getLessonsDb()
-    .prepare("SELECT * FROM lessons WHERE (id LIKE ? OR title LIKE ? OR advice LIKE ?) ORDER BY id")
-    .all(`%${kw}%`, `%${kw}%`, `%${kw}%`) as unknown as Record<string, unknown>[]).map(rowToLesson);
 }
 
 function bumpFactRecall(id: string): void {
@@ -381,154 +259,6 @@ export function consolidateDue(scope: string): boolean {
   return Number(fresh.n) >= CONSOLIDATE_NEW_SINCE;
 }
 
-// ---------- advisor drafts(M3 写管线) ----------
-
-/** keywords → argsRegex detector JSON(转义 alternation, 规则段本地命中); 无有效词 → null 走语义层 */
-export function buildDetectorJson(keywords: unknown): string | null {
-  const kws = (Array.isArray(keywords) ? keywords : [])
-    .filter((k) => typeof k === "string" && k.trim().length >= 2).slice(0, 6);
-  return kws.length
-    ? JSON.stringify({ type: "argsRegex", tools: ["bash", "edit", "write"], pattern: kws.map((k) => k.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") })
-    : null;
-}
-
-/**
- * 起草查重(2026-11-30): 同触发词(归一化后同 pattern)或标题字符二元组 Jaccard ≥ 0.6 视为同一教训;
- * 池 = 未归档的 pending/active(本 scope + global)。止住同一模式被反复起草堆满待审队列(曾 sleep 一词 13 条)
- */
-export function findDraftDuplicate(title: string, detectorJson: string | null, scope: string): string | null {
-  const rows = getLessonsDb()
-    .prepare("SELECT id, title, detector_json FROM lessons WHERE status IN ('pending','active') AND scope IN (?, 'global')")
-    .all(scope) as unknown as { id: string; title: string; detector_json: string | null }[];
-  const normPattern = (det: string | null): string | null => {
-    try {
-      const d = JSON.parse(det ?? "null") as { pattern?: string } | null;
-      return d?.pattern ? d.pattern.split("|").map((s) => s.trim()).sort().join("|") : null;
-    } catch { return null; }
-  };
-  const bigrams = (s: string): Set<string> => {
-    const t = s.replace(/[\s\p{P}]/gu, "");
-    const out = new Set<string>();
-    for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
-    return out;
-  };
-  const pat = normPattern(detectorJson);
-  const bg = bigrams(title);
-  for (const r of rows) {
-    if (pat && normPattern(r.detector_json) === pat) return r.id;
-    const ob = bigrams(r.title);
-    let inter = 0;
-    for (const g of bg) if (ob.has(g)) inter++;
-    if (inter && inter / (bg.size + ob.size - inter) >= 0.6) return r.id;
-  }
-  return null;
-}
-
-/** advisor 起草教训 → 预审分流(A2: 2026-12-16); severity 上限 high(无 critical 起草权) */
-/** 分流规则: origin=user → 直接 active; advisor+severity=high 或 pattern 含裸泛词 → pending 人审; 其余(精准 detector/语义层) → 直接 active */
-/** 泛词判定: pattern 的单个 alternation 项完全等于高频裸词(write/read/cp/ssh…) — 会误触海量日常调用 */
-const VAGUE_TOKENS = new Set(["write", "read", "edit", "file", "backup", "data", "tmp", "test", "cp", "ssh", "rm", "python3", "python", "grep", "find", "ls", "cat", "mv", "mkdir", "touch", "原型", "大屏", "透明", "待拍板"]);
-export function isVaguePattern(detectorJson: string | null): boolean {
-  if (!detectorJson) return false; // 语义层教训(无 detector): 审查者检索把关, 不算泛
-  try {
-    const pat = JSON.parse(detectorJson)?.pattern;
-    if (typeof pat !== "string" || !pat) return false;
-    return pat.split("|").map((s: string) => s.trim()).some((tok: string) => VAGUE_TOKENS.has(tok));
-  } catch {
-    return false;
-  }
-}
-
-export function insertLessonDraft(title: string, advice: string, severity: string, scope: string, detectorJson: string | null = null, origin: "advisor" | "user" = "advisor"): string {
-  const sev = ["low", "medium", "high"].includes(severity) ? severity : "medium";
-  const id = `l:draft-${now().replace(/[-:TZ.]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 5)}`;
-  // A2 分流: 用户令写→active; advisor 起草 high 危或泛词→pending 人审; 其余 agent 自批直接生效
-  const status = origin === "user" ? "active"
-    : origin === "advisor" && (sev === "high" || isVaguePattern(detectorJson)) ? "pending"
-    : "active";
-  getLessonsDb()
-    .prepare("INSERT INTO lessons(id, title, advice, severity, detector_json, status, origin, scope, counters_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-    .run(id, title, advice, sev, detectorJson, status, origin, scope, '{"hit":0,"failure":0,"recall":0}', now(), now());
-  return id;
-}
-
-/** 犯错事件审计行(counters.field=failure 时同步写) */
-export function writeFailureLog(project: string, lessonId: string | null, cluster: string | null, evidence: string): void {
-  getLessonsDb()
-    .prepare("INSERT INTO failure_log(ts, project, lesson_id, cluster, evidence) VALUES (?,?,?,?,?)")
-    .run(now(), project, lessonId, cluster, evidence);
-}
-
-// ---------- 注入与拨号日志(2026-11-30: 每条注入/每次拨号落一行, 供 /memory log|stats 统计打扰与误报) ----------
-
-function ensureLogTables(): void {
-  const db = getLessonsDb();
-  db.exec("CREATE TABLE IF NOT EXISTS reminder_log (id INTEGER PRIMARY KEY, ts TEXT, session TEXT, project TEXT, level TEXT, source TEXT, kind TEXT, lesson_id TEXT, trigger_txt TEXT, text TEXT, feedback TEXT, feedback_at TEXT)");
-  db.exec("CREATE TABLE IF NOT EXISTS call_log (id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, ok INTEGER, ms INTEGER, detail TEXT, error TEXT)");
-}
-
-export interface ReminderRow {
-  id: number; ts: string; session: string | null; project: string | null; level: string | null; source: string | null;
-  kind: string | null; lesson_id: string | null; trigger_txt: string | null; text: string | null; feedback: string | null;
-}
-
-/** 一条注入流水: level L2–L6 / source rule|advisor / kind lesson|drift|correct|halt|block */
-export function logReminder(r: { session: string | null; project: string; level: string; source: string; kind: string; lessonId?: string | null; trigger?: string | null; text?: string | null }): number {
-  const res = getLessonsDb()
-    .prepare("INSERT INTO reminder_log(ts, session, project, level, source, kind, lesson_id, trigger_txt, text) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(now(), r.session, r.project, r.level, r.source, r.kind, r.lessonId ?? null, r.trigger ? r.trigger.slice(0, 160) : null, r.text ? r.text.slice(0, 200) : null);
-  return Number(res.lastInsertRowid);
-}
-
-/** 最近 limit 条注入(session=null 取全部会话; 空串=无会话标识的 ephemeral 会话, 不回退到全部); 新的在前 */
-export function listReminders(session: string | null, limit = 10): ReminderRow[] {
-  const db = getLessonsDb();
-  return (session === null
-    ? db.prepare("SELECT * FROM reminder_log ORDER BY id DESC LIMIT ?").all(limit)
-    : db.prepare("SELECT * FROM reminder_log WHERE session = ? ORDER BY id DESC LIMIT ?").all(session, limit)) as unknown as ReminderRow[];
-}
-
-/** 标注某会话最近 n 条注入为噪音/有用(误报率的唯一人工口径, /memory noise|useful [N]) */
-export function feedbackRecent(session: string, feedback: "noise" | "useful", n = 1): number {
-  const ids = listReminders(session, n).map((r) => r.id);
-  if (!ids.length) return 0;
-  const r = getLessonsDb()
-    .prepare(`UPDATE reminder_log SET feedback = ?, feedback_at = ? WHERE id IN (${ids.map(() => "?").join(",")})`)
-    .run(feedback, now(), ...ids);
-  return Number(r.changes);
-}
-
-/** 一次拨号流水: ok/耗时/摘要(脱敏元数据)/错误 */
-export function logCall(kind: string, ok: boolean, ms: number, detail?: string, error?: string): void {
-  getLessonsDb()
-    .prepare("INSERT INTO call_log(ts, kind, ok, ms, detail, error) VALUES (?,?,?,?,?,?)")
-    .run(now(), kind, ok ? 1 : 0, ms, detail ? detail.slice(0, 400) : null, error ? error.slice(0, 200) : null);
-}
-
-/** 注入统计(近 N 天): 总量/按级别/按来源/按教训(含噪音标注)/advisor 各 kind/拨号成功率与耗时 */
-export function reminderStats(days = 7): Record<string, unknown> {
-  const db = getLessonsDb();
-  const since = new Date(Date.now() - days * 86400_000).toISOString();
-  const by = (where: string) => Object.fromEntries(
-    (db.prepare(`SELECT ${where} k, COUNT(*) n FROM reminder_log WHERE ts >= ? GROUP BY k`).all(since) as unknown as { k: string; n: number }[]).map((r) => [String(r.k), r.n]),
-  );
-  const lessons = db.prepare("SELECT lesson_id, COUNT(*) n, SUM(feedback='noise') noise, SUM(feedback='useful') useful FROM reminder_log WHERE ts >= ? AND lesson_id IS NOT NULL GROUP BY lesson_id ORDER BY n DESC LIMIT 15")
-    .all(since) as unknown as { lesson_id: string; n: number; noise: number | null; useful: number | null }[];
-  const calls = (db.prepare("SELECT kind, COUNT(*) n, SUM(ok) ok, AVG(ms) ms FROM call_log WHERE ts >= ? GROUP BY kind").all(since) as unknown as { kind: string; n: number; ok: number | null; ms: number | null }[]);
-  const marked = db.prepare("SELECT COUNT(*) n, SUM(feedback='noise') noise FROM reminder_log WHERE ts >= ? AND feedback IS NOT NULL").get(since) as { n: number; noise: number | null };
-  const total = (db.prepare("SELECT COUNT(*) n FROM reminder_log WHERE ts >= ?").get(since) as { n: number }).n;
-  return {
-    days,
-    total,
-    byLevel: by("level"),
-    bySource: by("source"),
-    advisorKinds: by("kind"),
-    noiseRate: marked.n ? `${marked.noise ?? 0}/${marked.n}` : "0/0(未标注; 用 /memory noise|useful [N])",
-    topLessons: lessons.map((r) => ({ lesson: r.lesson_id, n: r.n, noise: r.noise ?? 0, useful: r.useful ?? 0 })),
-    calls: calls.map((r) => ({ kind: r.kind, n: r.n, ok: r.ok ?? 0, avgMs: Math.round(Number(r.ms ?? 0)) })),
-  };
-}
-
 // ---------- diary(T213 重做: 工作单元条目, 可改可并; 时间列约定: ts=UTC 排序, local_date=本地日 归档/展示) ----------
 
 export interface DiaryRow {
@@ -536,12 +266,6 @@ export interface DiaryRow {
   title: string | null; outcome: string | null; status: string | null; minutes: number | null; updated_at: string | null;
 }
 
-/** 本地日期 YYYY-MM-DD (Asia/Shanghai) — 与 task.ts localDate 同源, 避免循环依赖在此独立实现 */
-export function localDateOf(ts: string): string {
-  try {
-    return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ts));
-  } catch { return ts.slice(0, 10); }
-}
 export function localTimeOf(ts: string): string {
   try {
     return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ts));

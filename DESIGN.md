@@ -91,6 +91,8 @@ CREATE TABLE consolidation_log ( -- 梳理审计(对象=facts, 同库)
 
 ## 2. 读管线(每次注入必经)
 
+> **2026-12-16 教训侧重写为 lessons-v5**: 四通道(①常驻 ②索引+攒账 ③关键词命中 ④小模型判别)+硬闸 的完整设计见 **docs/lessons-v5.md**; 代码在 `extension/store.ts`(存储/门禁/分流/配额/常驻FIFO)+`extension/inject.ts`(注入决策纯函数), 三宿主(pi/DSH/ZCode)共用, 宿主零判别逻辑。本节下文关于教训注入的描述(规则段节奏/去重/索引)以 v5 为准, facts/diary/任务段部分不变。
+
 ```
 触发: session_start(开场) | turn_end(次轮) | tool_call(调用前)
   │

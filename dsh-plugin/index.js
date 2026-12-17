@@ -12,7 +12,7 @@ import * as DET from "../extension/detector.ts";
 import * as TL from "../extension/task.ts";
 import {
   sessions, initMessageFactory, getSt, bind, initSession, disposeSession,
-  buildOpenSection, pushAction, extractExitCode, onTurnEnd, onCompactionStart, onCompactionEnd,
+  buildOpenSection, pushAction, extractExitCode, onTurnEnd, onCompactionStart, onCompactionEnd, hardGate,
 } from "./state.js";
 import { registerTools } from "./tools.js";
 import { registerCommands } from "./commands.js";
@@ -59,15 +59,9 @@ export async function apply(ctx) {
       const st = bind(agent);
       const tool = String(exec.name ?? "");
       const args = exec.arguments;
-      // L6 硬闸: severity=critical 且有 detector, 命中即 deny
-      for (const l of DB.listActiveLessons(st.slug)) {
-        if (l.severity !== "critical" || !l.detector) continue;
-        if (DET.matchLesson(l, tool, args, true)) {
-          DB.bumpLessonCounter(l.id, "hit");
-          DB.logReminder({ session: st.key, project: st.slug, level: "L6", source: "rule", kind: "block", lessonId: l.id, trigger: tool });
-          return { kind: "deny", reason: `[教训硬闸 ${l.id}] ${l.title}\n${l.advice ?? ""}` };
-        }
-      }
+      // L6 硬闸(共享层 INJ.hardGateCheck): critical 且有 detector, 命中即 deny
+      const block = hardGate(st, tool, args);
+      if (block) return { kind: "deny", reason: block };
       pushAction(st, tool, args);
       DET.noteToolStart(tool, args);
     } catch { /* 插件异常不阻断工具 */ }
@@ -108,7 +102,7 @@ export async function apply(ctx) {
           break;
         }
         case "turn/start":
-          st.runSegments = 0;
+          st.inj.runSegments = 0;
           break;
         case "turn/end":
           onTurnEnd(st);

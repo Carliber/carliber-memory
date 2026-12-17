@@ -84,9 +84,10 @@ export function registerCommands(ctx) {
         case "lesson": {
           const add = arg.match(/^add\s+(\S+)\s+([\s\S]+)$/);
           if (add) {
-            const id = DB.insertLessonDraft(add[1].slice(0, 80), add[2].trim(), "medium", slug, null);
-            DB.setLessonStatus(id, "active"); // 人工通道直接生效
-            return ok(`教训已生效: ${id} ${add[1]}`);
+            const r = DB.insertLessonDraft(add[1].slice(0, 80), add[2].trim(), "medium", slug, null, "user");
+            if (!r.ok) return ok(`教训写入被拒: ${r.reason}`);
+            DB.setLessonStatus(r.id, "active"); // 人工通道直接生效
+            return ok(`教训已生效: ${r.id} ${add[1]}`);
           }
           return err("用法: /memory lesson add <标题无空格> <advice>");
         }

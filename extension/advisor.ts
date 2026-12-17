@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import {
   type Lesson, getLesson, bumpLessonCounter, insertLessonDraft, writeFailureLog,
-  listActiveLessons, buildDetectorJson, findDraftDuplicate, logCall,
+  listActiveLessons, buildDetectorJson, logCall,
   factsForLoad, applyConsolidation, consolidateDue, logReminder,
 } from "./db.ts";
 
@@ -156,7 +156,7 @@ export async function callAdvisor(input: AdvisorInput): Promise<AdvisorResult> {
 }
 
 /** 落库: counters 自动应用(failure 同步写 failure_log); drafts → 预审分流(A2: high/泛词→pending, 其余→active; 同触发词/近似标题不重复起草); 返回 draft id 供通知 */
-export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { appliedCounters: number; draftIds: string[]; failures: string[]; skipped: Array<{ title: string; dupOf: string }> } {
+export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { appliedCounters: number; draftIds: string[]; failures: string[]; rejected: Array<{ title: string; reason: string }> } {
   const failures: string[] = [];
   let appliedCounters = 0;
   for (const c of r.counters.slice(0, 10)) {
@@ -170,15 +170,15 @@ export function applyAdvisorResult(r: AdvisorResult, projectSlug: string): { app
     }
   }
   const draftIds: string[] = [];
-  const skipped: Array<{ title: string; dupOf: string }> = [];
+  const rejected: Array<{ title: string; reason: string }> = []; // A4 门禁拒(未落库, gate_log 已留痕)
   for (const d of r.drafts.slice(0, 2)) {
     if (!d?.title || !d.advice) continue;
     const det = buildDetectorJson(d.keywords);
-    const dupOf = findDraftDuplicate(String(d.title), det, projectSlug);
-    if (dupOf) { skipped.push({ title: String(d.title).slice(0, 40), dupOf }); continue; } // 同模式已起草/已生效, 不再堆待审队列
-    draftIds.push(insertLessonDraft(String(d.title).slice(0, 80), String(d.advice), String(d.severity ?? "medium"), projectSlug, det));
+    const res = insertLessonDraft(String(d.title).slice(0, 80), String(d.advice), String(d.severity ?? "medium"), projectSlug, det, "advisor");
+    if (!res.ok) { rejected.push({ title: String(d.title).slice(0, 40), reason: res.reason }); continue; }
+    draftIds.push(res.id);
   }
-  return { appliedCounters, draftIds, failures, skipped };
+  return { appliedCounters, draftIds, failures, rejected };
 }
 
 /** notes 降重复: 规则段已提醒过的教训(本轮 detector 命中或本会话已注入)不再由 advisor 重复 lesson-hit */

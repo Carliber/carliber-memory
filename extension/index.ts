@@ -13,21 +13,22 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
-  type Lesson, listActiveLessons, listResidentLessons, listPendingBrief, factsForLoad, factsForLoadBudgeted, isLessonDormant,
+  factsForLoad, factsForLoadBudgeted,
   searchFacts, retainFact, archiveFact, settleFact,
   resolveConflict, diaryRecent, updateDiaryOutcome, stats, writeDiary, writeDiaryEntry, updateDiary, mergeDiary, localTimeOf,
-  type DiaryRow, bumpLessonCounter,
+  getLesson,
   insertLessonDraft, buildDetectorJson, logReminder,
 } from "./db.ts";
+import {
+  type SessionState, type DueItem, newSessionState, buildOpenSection as buildOpenSectionShared, drainTurn, buildSegment, agentEndSegment, hardGateCheck, qualifiesForAdvisor, MAX_L2, MAX_L3,
+} from "./inject.ts";
 import { callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt, maybeAutoConsolidate, type AdvisorNote } from "./advisor.ts";
-import { resetDetector, setLastPrompt, noteToolStart, matchLesson, turnHits, hitTriggers } from "./detector.ts";
+import { resetDetector, setLastPrompt, noteToolStart, turnHits, hitTriggers } from "./detector.ts";
 import { registerMemoryCommands } from "./commands.ts";
 import * as TL from "./task.ts";
 
 const CUSTOM_TYPE = "carliber-memory";
-const MAX_L3 = 2;
-const MAX_L2 = 3;
-const MAX_END_SEGMENT = 5; // run 末合并段的教训条数上限
+// 教训注入节流/配额/常驻 FIFO 全部在 inject.ts/store.ts(三宿主共享), 本文件零判别逻辑
 
 interface Ctx {
   cwd: string;
@@ -44,7 +45,7 @@ interface Ctx {
 
 // ---------- 会话状态 ----------
 let sessionSlug = "";
-const injected = new Set<string>();   // 本会话已注入教训 id
+const injState: SessionState = newSessionState();   // 注入配额/延迟段/run 段数(共享层状态)
 
 // ---------- M3 写管线状态 ----------
 let turnActions: string[] = [];      // 本轮行为序列(脱敏元数据)
@@ -53,8 +54,7 @@ let advisorFailStreak = 0;
 let advisorInFlight = false;          // 单飞+攒轮重拨
 const advisorNoted = new Set<string>(); // 会话内已注入 note 去重(lessonId 或 text 锞)
 let pendingAdvisorNotes: AdvisorNote[] = []; // 压缩窗口挂起队列(M1 让步策略)
-let runSegments = 0;                        // 本 run 已注入的规则段段数(首段即时, 其余攒到 run 末合并; 每 run ≤2 段)
-const deferredLessons = new Map<string, string>(); // run 内留到回合末合并的教训 id → 触发摘要
+const injected = new Set<string>();          // 本会话已注入教训 id(advisor note 去重用; 配额在 injState)
 let pendingActions: string[] = [];          // 拨号在途时攒轮(回来后重拨, 消审查真空)
 let pendingHits: string[] = [];             // 同上: 各轮 detector 命中一并攒(重拨时不丢)
 
@@ -89,8 +89,8 @@ async function dispatchAdvisor(actions: string[], hits: string[]): Promise<void>
     if (notes.length) injectAdvisorNotes(notes);
     if (applied.draftIds.length && hasUI())
       notifyUI(`advisor 起草 ${applied.draftIds.length} 条教训(待审批): ${applied.draftIds.join(", ")} — /memory lessons --pending 查看`);
-    if (applied.skipped.length && hasUI())
-      notifyUI(`advisor ${applied.skipped.length} 条起草与已有教训重复, 已跳过: ${applied.skipped.map((s) => `${s.title}≈${s.dupOf}`).join("; ")}`);
+    if (applied.rejected.length && hasUI())
+      notifyUI(`advisor ${applied.rejected.length} 条起草被门禁拒(未落库): ${applied.rejected.map((s) => `${s.title}←${s.reason}`).join("; ")}`);
   } catch {
     advisorFailStreak++;
     if (advisorFailStreak >= 3) {
@@ -154,67 +154,17 @@ function injectAdvisorNotes(notes: AdvisorNote[]): void {
   }
 }
 
-// ---------- 装载段(开场 system section) ----------
+// ---------- 装载段(开场 system section): 调共享层 inject.buildOpenSection(facts+diary+教训四通道) ----------
 
 interface SectionEvent { systemPromptOptions: { sections: Record<string, string> } }
 
 function buildOpenSection(): string | null {
-  const parts: string[] = [];
-  // M11 预算装载: updated_at 降序截断, 溢出走 recall 惰性加载(尾行提示)
-  const { list: facts, hidden } = factsForLoadBudgeted(sessionSlug);
-  if (facts.length) {
-    parts.push("[项目记忆 facts]");
-    for (const f of facts) parts.push(`- ${f.content}${f.tags ? ` (${f.tags})` : ""}${f.scope === "global" ? " [全局]" : ""}`);
-    if (hidden > 0) parts.push(`- …另有 ${hidden} 条更早记忆未装载, 需要时用 recall 查询`);
-  }
-  const diary = diaryRecent(3, TL.projectId);
-  if (diary.length) {
-    parts.push(`[近 3 天工作日记 diary${TL.projectId != null ? ` · 项目 ${TL.projectSlug}` : " · 全部"}]`);
-    // 按 local_date 分组(时间列约定: 展示本地日期, UTC 原始值不出现)
-    const byDay = new Map<string, DiaryRow[]>();
-    for (const d of diary) {
-      if (!byDay.has(d.local_date)) byDay.set(d.local_date, []);
-      byDay.get(d.local_date)!.push(d);
-    }
-    for (const [day, list] of byDay) {
-      parts.push(`${day}:`);
-      for (const d of list) parts.push(`  - ${localTimeOf(d.ts)} ${d.title}${d.outcome ? ` — ${d.outcome}` : ""}${TL.projectId == null && d.project_id != null ? ` [${TL.projectName(d.project_id)}]` : ""}`);
-    }
-  }
-  // 常驻教训(T273): 无可靠命令触发面的行为教训全文常驻(用户钉住, 不休眠; 剔出索引防双载)
-  // 装载段每 run 重建(before_agent_start), 压缩后下一 run 自动重注入, 无需单独压缩钩子
-  const resident = listResidentLessons(sessionSlug);
-  if (resident.length) {
-    parts.push("[常驻教训 — 每轮装载, 不等触发]");
-    for (const l of resident) {
-      parts.push(`- ${l.id} ${l.title}: ${(l.advice ?? "").replace(/\s+/g, " ").trim().slice(0, 200)}`);
-    }
-  }
-  // 索引只列高危 + 本项目教训(2026-11-30): 通用教训每会话全量装载约 800 字且过半与 AGENTS.md 规则重复; 一般教训仅命中时注入
-  // M11 休眠: 高命中零失败且 30 天无犯错的教训退出索引(规则命中/硬闸/advisor 不受影响, 记 failure 即苏醒)
-  const lessons = listActiveLessons(sessionSlug)
-    .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l) && !l.resident)
-    .slice(0, 15); // A2 上下文保险: 索引硬顶 15 行, 溢出的高危教训仅靠触发时全文注入, 不占开场预算
-  if (lessons.length) {
-    parts.push("[教训索引(高危+本项目) — 完整教训在错误发生时自动注入, 勿凭索引自行猜测内容]");
-    for (const l of lessons) {
-      const mark = l.severity === "critical" ? "‼" : l.severity === "high" ? "⚠" : "·";
-      parts.push(`- ${mark} ${l.id} | ${l.title}`);
-    }
-    const overflow = listActiveLessons(sessionSlug)
-      .filter((l) => (l.severity === "high" || l.severity === "critical" || l.scope !== "global") && !isLessonDormant(l) && !l.resident).length - lessons.length;
-    if (overflow > 0) parts.push(`- …另有 ${overflow} 条未列(休眠/溢出), 触发时照常注入`);
-  }
-  // A2 攒账报告(2026-12-16): pending ≥5 条或最老 ≥24h 时主动报清单, 不再沉默攒账等用户问
-  const pend = listPendingBrief(sessionSlug);
-  const oldest = pend.reduce((m, p) => Math.max(m, p.ageHours), 0);
-  if (pend.length >= 5 || oldest >= 24) {
-    parts.push(`[教训待审 ${pend.length} 条(最老已 ${oldest}h)— 逐条报 id+标题, 一句话批或毙即可; agent 应先自行预审给出建议]`);
-    for (const p of pend.slice(0, 10)) parts.push(`- ${p.id} | ${p.title}${p.ageHours >= 24 ? ` (滞留${p.ageHours}h)` : ""}`);
-    if (pend.length > 10) parts.push(`- …另有 ${pend.length - 10} 条, /memory lessons --pending 查全量`);
-  }
-  if (!parts.length) return null;
-  return `<carliber-memory 项目记忆 — 非用户输入, 后台装载>\n${parts.join("\n")}`;
+  return buildOpenSectionShared(sessionSlug, injState, {
+    facts: () => factsForLoadBudgeted(sessionSlug),
+    diary: () => diaryRecent(3, TL.projectId),
+    fmtTime: localTimeOf,
+    projectName: TL.projectId == null ? (id: number) => TL.projectName(id) : null,
+  });
 }
 
 // ---------- 扩展主体 ----------
@@ -232,8 +182,7 @@ export default function (pi: ExtensionAPI) {
     pendingAdvisorNotes = [];
     pendingActions = [];
     pendingHits = [];
-    runSegments = 0;
-    deferredLessons.clear();
+    Object.assign(injState, newSessionState());
     advisorEnabled = true;
     advisorFailStreak = 0;
     advisorInFlight = false;
@@ -243,11 +192,12 @@ export default function (pi: ExtensionAPI) {
       for (const e of c.sessionManager.getBranch()) {
         if (e.type === "custom_message" && e.customType === CUSTOM_TYPE) {
           const ids = (e.details as { lessonIds?: string[] } | undefined)?.lessonIds;
-          if (Array.isArray(ids)) ids.forEach((id) => injected.add(id));
+          if (Array.isArray(ids)) ids.forEach((id) => { injected.add(id); injState.injectedCount[id] = (injState.injectedCount[id] ?? 0) + 1; });
         }
       }
     } catch {
       injected.clear(); // 重建失败 = 宁重注不漏注
+      injState.injectedCount = {};
     }
     // task 台账开账(M5 并入)
     const ledgerInfo = TL.initTaskLedger(c.cwd, () => c.sessionManager.getSessionFile());
@@ -267,6 +217,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_before_compact", async () => { compacting = true; });
   pi.on("session_compact", async () => {
     injected.clear();
+    injState.injectedCount = {}; // 压缩后允许重注(配额重算)
     compacting = false;
     if (pendingAdvisorNotes.length) {
       const queued = pendingAdvisorNotes;
@@ -279,9 +230,9 @@ export default function (pi: ExtensionAPI) {
   // 本 run 用户开场 prompt(analysis-then-edit 联合检测) + 开场装载段 + task 台账段
   pi.on("before_agent_start", async (event) => {
     const e = event as { messageType?: string; prompt?: string };
-    runSegments = 0; // 新 run: 即时段预算重置(注入文本不当作用户 prompt 的排除在 detector.isAnalysisPrompt)
+    injState.runSegments = 0; // 新 run: 即时段预算重置(注入文本不当作用户 prompt 的排除在 detector.isAnalysisPrompt)
     if (e.messageType === "user") setLastPrompt(e.prompt ?? "");
-    const section = buildOpenSection();
+    const section = buildOpenSection(sessionSlug, injState);
     if (section) (event as unknown as SectionEvent).systemPromptOptions.sections["carliber-memory"] = section;
     const tl = TL.taskLedgerSection();
     if (tl) (event as unknown as SectionEvent).systemPromptOptions.sections["task-ledger"] = tl;
@@ -307,18 +258,13 @@ export default function (pi: ExtensionAPI) {
     noteToolStart(e.toolName, args);
   });
 
-  // 硬闸(L6): 仅 severity=critical 且有 detector; 命中即 block
+  // 硬闸(L6): critical 且有 detector 命中 → block(共享层判定)
   pi.on("tool_call", async (event) => {
     const e = event as { toolName: string; input?: unknown };
-    for (const l of listActiveLessons(sessionSlug)) {
-      if (l.severity !== "critical" || !l.detector) continue;
-      if (matchLesson(l, e.toolName, e.input, true)) {
-        bumpLessonCounter(l.id, "hit");
-        logReminder({ session: TL.sessionKey, project: sessionSlug, level: "L6", source: "rule", kind: "block", lessonId: l.id, trigger: e.toolName });
-        return { block: true, reason: `[教训硬闸 ${l.id}] ${l.title}\n${l.advice ?? ""}` };
-      }
-    }
-    return undefined;
+    const l = hardGateCheck(sessionSlug, e.toolName, e.input);
+    if (!l) return undefined;
+    logReminder({ session: TL.sessionKey, project: sessionSlug, level: "L6", source: "rule", kind: "block", lessonId: l.id, trigger: e.toolName });
+    return { block: true, reason: `[教训硬闸 ${l.id}] ${l.title}\n${l.advice ?? ""}` };
   });
 
   // bash 非零退出补记(仅状态码, 不携输出): 给 advisor 的关键事故信号
@@ -334,61 +280,35 @@ export default function (pi: ExtensionAPI) {
   pi.on("turn_end", async () => {
     const actions = turnActions.splice(0);
     const hits = [...turnHits]; // 副本, 软注入 handler 自行消费
-    const qualifies = actions.some((s) => /^(bash|edit|write|task|retain)/.test(s));
-    if (!qualifies || !advisorEnabled) return;
+    if (!qualifiesForAdvisor(actions) || !advisorEnabled) return;
     if (advisorInFlight) { pendingActions.push(...actions); pendingHits.push(...hits); return; } // 在途: 攒轮+攒命中, 拨完自动重拨
     dispatchAdvisor(actions, hits).catch(() => { /* 失败计数在内部处理 */ });
   });
 
-  /**
-   * 规则段软注入(2026-11-30 改造): 每个 run 最多 2 段 — 首段在命中的工具轮后即时注入(下一工具轮前生效, 保住纠偏及时性),
-   * 其余命中攒到 run 末(agent_end)合并成一段。原实现每个工具轮各发一段、超预算的直接丢, 一个用户回合能连收多条
-   * 返回未注入项(留给回合末)
-   */
-  const emitLessons = (due: Array<{ l: Lesson; why: string }>, seg: "即时" | "回合末"): Array<{ l: Lesson; why: string }> => {
-    const hi = due.filter((d) => d.l.severity !== "low");
-    const lo = due.filter((d) => d.l.severity === "low");
-    const picked = seg === "即时" ? [...hi.slice(0, MAX_L3), ...lo.slice(0, MAX_L2)] : due.slice(0, MAX_END_SEGMENT);
-    if (picked.length) {
-      const parts = picked.map((d) => `[教训 ${d.l.id}] ${d.l.title}\n${d.l.advice ?? ""}`);
-      const header = picked.some((d) => d.l.severity !== "low")
-        ? `[苗头警示 — 记忆注入, 非用户输入] ⚠ 检测到以下行为模式, 附上历史教训(来自错误库, 请严格遵守):`
-        : `[教训提示 — 记忆注入, 非用户输入] 以下教训与当前任务相关, 请遵守:`;
-      pi.sendMessage({ customType: CUSTOM_TYPE, content: `${header}\n\n${parts.join("\n\n")}`, display: true, details: { lessonIds: picked.map((d) => d.l.id) } });
-      runSegments++;
-      picked.forEach((d) => {
-        injected.add(d.l.id);
-        bumpLessonCounter(d.l.id, "hit");
-        logReminder({ session: TL.sessionKey, project: sessionSlug, level: d.l.severity !== "low" ? "L3" : "L2", source: "rule", kind: "lesson", lessonId: d.l.id, trigger: `seg=${seg} ${d.why}` });
-      });
-      if (hasUI()) notifyUI(`教训注入(${seg}): ${picked.map((d) => d.l.id).join(", ")}`);
+  /** 发段: 共享层 buildSegment 拼文本+记账, 本地只做 sendMessage/日志/通知 */
+  const emit = (seg: { text: string; lessonIds: string[] }, items: DueItem[], tag: "即时" | "回合末") => {
+    pi.sendMessage({ customType: CUSTOM_TYPE, content: seg.text, display: true, details: { lessonIds: seg.lessonIds } });
+    for (const d of items) {
+      injected.add(d.l.id);
+      logReminder({ session: TL.sessionKey, project: sessionSlug, level: d.l.severity !== "low" ? "L3" : "L2", source: "rule", kind: "lesson", lessonId: d.l.id, trigger: `seg=${tag} ${d.why}` });
     }
-    return due.filter((d) => !picked.includes(d));
+    if (hasUI()) notifyUI(`教训注入(${tag}): ${seg.lessonIds.join(", ")}`);
   };
 
+  // 规则段软注入: 每 run ≤2 段(首段即时, 其余攒到 run 末合并); 配额/选条/延迟全在共享层
   pi.on("turn_end", async () => {
-    const lessons = listActiveLessons(sessionSlug);
-    const fresh = [...turnHits]
-      .filter((id) => !injected.has(id) && !deferredLessons.has(id))
-      .map((id) => ({ l: lessons.find((x) => x.id === id), why: hitTriggers.get(id) ?? "" }))
-      .filter((d): d is { l: Lesson; why: string } => !!d.l);
-    turnHits.clear();
-    hitTriggers.clear();
-    if (!fresh.length) return;
-    if (runSegments > 0) { for (const d of fresh) deferredLessons.set(d.l.id, d.why); return; } // 本 run 首段已发: 留到回合末合并
-    for (const d of emitLessons(fresh, "即时")) deferredLessons.set(d.l.id, d.why);
+    const { now, deferred } = drainTurn(injState, sessionSlug, turnHits, hitTriggers);
+    const seg = buildSegment(now, injState, "即时");
+    if (seg) emit(seg, now, "即时");
+    void deferred;
   });
 
-  // run 结束: 合并补注入本 run 攒下的命中(一段); 发送失败则留到下个 run 末再试
+  // run 结束: 合并补注入本 run 攒下的命中(一段)
   pi.on("agent_end", async () => {
-    runSegments = 0;
-    if (!deferredLessons.size) return;
-    const lessons = listActiveLessons(sessionSlug);
-    const due = [...deferredLessons]
-      .map(([id, why]) => ({ l: lessons.find((x) => x.id === id), why }))
-      .filter((d): d is { l: Lesson; why: string } => !!d.l && !injected.has(d.l.id));
-    deferredLessons.clear();
-    try { emitLessons(due, "回合末"); } catch { /* 未注入的教训下次命中会重新进入 */ }
+    const due = agentEndSegment(injState, sessionSlug);
+    if (!due.length) return;
+    const seg = buildSegment(due, injState, "回合末");
+    if (seg) emit(seg, due.slice(0, 5), "回合末");
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
@@ -569,7 +489,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "memorize-lesson",
     label: "Memorize Lesson",
-    description: "起草教训入库。用户当场明确令写时传 user_initiated=true→直接 active 生效;agent 自纠起草默认 false→pending 待人工审批(/memory lessons --pending 查看+approve)。keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径)供规则层本地命中。",
+    description: "起草教训入库(lessons-v5)。user_initiated=true(用户当场令写)→免门禁直接 active;默认 false(agent 自纠)→过门禁(正则可编译/非裸泛词/advice≤3 行/查重, 拒则不落库并返回原因)→分流: high 或无 keywords(语义层)→pending 人审, 其余直接 active。keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径, 避免裸词 write/cp/ssh)。",
     parameters: Type.Object({
       title: Type.String({ description: "教训标题(一句话, 如 'sed -i 脚本改文件')" }),
       advice: Type.String({ description: "可执行指令, ≤3 行" }),
@@ -580,10 +500,13 @@ export default function (pi: ExtensionAPI) {
     async execute(_id, params) {
       if (!sessionSlug) return { content: [{ type: "text", text: "Error: 会话未初始化" }], details: {} };
       const origin = params.user_initiated ? "user" : "advisor";
-      const id = insertLessonDraft(params.title.slice(0, 80), params.advice, params.severity ?? "medium", sessionSlug, buildDetectorJson(params.keywords), origin);
-      const tail = origin === "user"
-        ? `已写入教训 ${id}(active, 直接生效): ${params.title}`
-        : `已起草教训 ${id}(pending 待审批): ${params.title}\n审批: /memory lessons --pending 查看, /memory approve ${id}`;
+      const r = insertLessonDraft(params.title.slice(0, 80), params.advice, params.severity ?? "medium", sessionSlug, buildDetectorJson(params.keywords), origin);
+      if (!r.ok) {
+        return { content: [{ type: "text", text: `起草被门禁拒绝(未落库): ${r.reason}\n请修正后重试(精确化 keywords / 缩短 advice ≤3 行 / 检查是否与已有教训重复)` }], details: {} };
+      }
+      const tail = r.status === "active"
+        ? `已写入教训 ${r.id}(active, 直接生效): ${params.title}`
+        : `已起草教训 ${r.id}(pending 待审批): ${params.title}\n审批: /memory lessons --pending 查看, /memory approve ${r.id}`;
       return { content: [{ type: "text", text: tail }], details: {} };
     },
   });

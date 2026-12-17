@@ -117,7 +117,7 @@ export function registerTools(ctx) {
 
   ctx.tools.register({
     name: "memorize-lesson",
-    description: "被用户纠正/发现自身反复犯错模式时, 当场起草一条教训(→pending 待人工审批, /memory lessons --pending 查看+approve)。这是教训库的主动写入口; keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径)供规则层本地命中。",
+    description: "起草教训入库(lessons-v5)。user_initiated=true(用户当场令写)→免门禁直接 active;默认 false(agent 自纠)→过门禁(正则可编译/非裸泛词/advice≤3 行/查重, 拒则不落库并返回原因)→分流: high 或无 keywords→pending 人审, 其余直接 active。keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径, 避免裸词 write/cp/ssh)。",
     parameters: {
       type: "object", additionalProperties: false, required: ["title", "advice"],
       properties: {
@@ -125,14 +125,18 @@ export function registerTools(ctx) {
         advice: { type: "string", description: "可执行指令, ≤3 行" },
         severity: { type: "string", enum: ["low", "medium", "high"], description: "low|medium|high(agent 起草上限 high)" },
         keywords: { type: "array", items: { type: "string" }, description: "触发关键词数组, 如 ['svn delete','生产库']" },
+        user_initiated: { type: "boolean", description: "用户当场明示令写教训时 true,直接 active" },
       },
     },
     output: OUT_TEXT,
     async execute(args, exec) {
       const st = bind(exec.agent);
       if (!st?.slug) return { text: "Error: 会话未初始化" };
-      const id = DB.insertLessonDraft(args.title.slice(0, 80), args.advice, args.severity ?? "medium", st.slug, DB.buildDetectorJson(args.keywords));
-      return { text: `已起草教训 ${id}(pending 待审批): ${args.title}\n审批: /memory lessons --pending 查看, /memory approve ${id}` };
+      const r = DB.insertLessonDraft(args.title.slice(0, 80), args.advice, args.severity ?? "medium", st.slug, DB.buildDetectorJson(args.keywords), args.user_initiated ? "user" : "advisor");
+      if (!r.ok) return { text: `起草被门禁拒绝(未落库): ${r.reason}\n请修正后重试(精确化 keywords / advice ≤3 行 / 检查重复)` };
+      return { text: r.status === "active"
+        ? `已写入教训 ${r.id}(active, 直接生效): ${args.title}`
+        : `已起草教训 ${r.id}(pending 待审批): ${args.title}\n审批: /memory lessons --pending 查看, /memory approve ${r.id}` };
     },
   });
 }
