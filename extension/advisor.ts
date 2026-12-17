@@ -20,6 +20,40 @@ import {
 
 const MODEL_REF = { provider: "zai-coding-cn", id: "glm-5.3-flash" };
 
+// A3(2026-12-16): 判别拨号主走 67 服务器 qwen4(本地推理, llama.cpp OpenAI 兼容, 无鉴权);
+// 失败即抛错→现有 3 败停用链接管→本地 detector 规则段(纯判别, 零依赖)继续兜底, 不再回落远端 glm
+// 测试可注入: process.env.CARLIBER_Q4_URL 覆盖 endpoint(死端口验证兜底链)
+const Q4_URL_BASE = process.env.CARLIBER_Q4_URL ?? "http://192.168.22.67:8082/v1";
+
+/** 67 qwen4 判别拨号: 无鉴权、不传 thinking(llama.cpp 不认 glm 扩展字段)、短超时(T4 本地推理) */
+async function q4Chat(system: string, user: string, maxTokens: number): Promise<string> {
+  const resp = await fetch(`${Q4_URL_BASE}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "qwen4",
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.1,
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!resp.ok) throw new Error(`Q4 HTTP ${resp.status}`);
+  const json = await resp.json() as { choices?: { message?: { content?: string; reasoning_content?: string } }[] };
+  const text = json?.choices?.[0]?.message?.content?.trim() || json?.choices?.[0]?.message?.reasoning_content?.trim();
+  if (!text) throw new Error("Q4 响应为空");
+  return text;
+}
+
+/** A3 判别化 prompt(主判别): 同 JSON schema(下游管线不动), 判别优先、起草克制 */
+const ADVISOR_PROMPT = `你是行为判别器(在途拨号, 结果异步注入)。逐条对照【教训索引】判别【本轮行为序列】是否违反。
+输出严格 JSON(无围栏无注释):
+{"notes":[{"severity":"low|medium|high","kind":"lesson-hit|drift|correct|halt","text":"…","lessonId":"l:…"}],"drafts":[{"title":"…","advice":"…","severity":"low|medium|high","keywords":["…"]}],"counters":[{"id":"l:…","field":"hit|failure|recall","delta":1}]}
+规则: 1) lesson-hit 仅引用索引内 lessonId, 判别不确=不报; 2) drift 只相对【本会话接手任务】或用户当场指令; 3) correct=错误正在发生且可逆, halt=不可逆且证据坐实(疑则不报), text ≤80 字祈使句; 4) "bash! exit=N" 表示命令非零退出失败; 5) drafts 仅当同类错误反复出现才起草, keywords=词面可匹配 bash 命令的关键词 2-4 个; 6) 无事输出全空数组。不确定就空。`;
+
 function readJson(p: string): Record<string, unknown> | null {
   try { return JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>; } catch { return null; }
 }
@@ -56,13 +90,13 @@ function extractJson(text: string): AdvisorResult | null {
   return { notes: notes as AdvisorNote[], drafts: drafts as AdvisorDraft[], counters: counters as AdvisorCounter[] };
 }
 
-/** 拨号: 返回解析后的结构; 抛错=失败(计一次) */
+/** 拨号: 返回解析后的结构; 抛错=失败(计一次)。A3: 67 qwen4 判别主力, 失败即抛→3 败停用链接管, 规则段纯判别兜底 */
 export async function callAdvisor(input: AdvisorInput): Promise<AdvisorResult> {
   const lessons = listActiveLessons(input.projectSlug);
   const lessonIndex = lessons.map((l: Lesson) => `- ${l.id} [${l.severity}] ${l.title}`).join("\n") || "(无)";
   const user = `【教训索引】\n${lessonIndex}\n\n【本会话接手任务】\n${input.sessionTaskLines.join("\n") || "(本会话未接手任务; 本轮工作以用户当场指令为准)"}\n【项目排队任务】${input.queuedCount} 条(未接手, 不属于本轮范围)\n\n【本轮行为序列(元数据)】\n${input.turnActions.join("\n") || "(无工具调用)"}\n\n【规则段已检出】\n${input.detectorHits.length ? input.detectorHits.join(", ") : "(无)"}`;
-  return loggedCall("advisor", { actions: input.turnActions.length, hits: input.detectorHits.length, tasks: input.sessionTaskLines.length }, async () => {
-    const text = await flashChat(SYSTEM_PROMPT, user, 800);
+  return loggedCall("advisor", { actions: input.turnActions.length, hits: input.detectorHits.length, tasks: input.sessionTaskLines.length, channel: "q4" }, async () => {
+    const text = await q4Chat(ADVISOR_PROMPT, user, 500);
     const parsed = extractJson(text);
     if (!parsed) throw new Error(`JSON 解析失败: ${text.slice(0, 120)}`);
     return parsed;
