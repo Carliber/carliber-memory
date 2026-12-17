@@ -92,7 +92,8 @@ function extractJson(text: string): AdvisorResult | null {
 
 // A3b(2026-12-16): 本地纯判别兜底 — transformers.js bge-reranker-base q8(280MB 离线, ~/.local/share/carliber-memory/models/)
 // 67 qwen4 不可达时接管判别(仅 lesson-hit, 无 drafts); 本地也不可用才抛错走 3 败停用链
-const LOCAL_RERANK_THRESHOLD = -1.0; // bge logit 阈值(实测: 命中 -0.69, 无关 -3 以下)
+const LOCAL_RERANK_THRESHOLD = -1.0; // bge logit 注入阈值(实测: 命中 -0.69, 无关 -3 以下)
+const LOCAL_RERANK_WEAK = -2.5;     // 弱信号阈值: (WEAK, THRESHOLD] 只记 recall 不注入, 供周报复盘调阈值
 let localReranker: { tokenizer: unknown; model: unknown } | null | undefined; // undefined=未加载, null=不可用
 async function getLocalReranker() {
   if (localReranker !== undefined) return localReranker;
@@ -108,13 +109,14 @@ async function getLocalReranker() {
   return localReranker;
 }
 
-/** 本地 bge 纯判别: 行为序列×全量 active 教训逐对打分, 过阈值生成 lesson-hit(规则段已检出的去重) */
+/** 本地 bge 纯判别: **逐行为**打分(每条 action × 每条教训取 max — reranker 判整体相关性, 多行为序列会互淹), 过阈值生成 lesson-hit; 规则段已检出的去重 */
 async function localRerankLessons(input: AdvisorInput): Promise<AdvisorResult | null> {
   const rer = await getLocalReranker();
   if (!rer) return null;
   const lessons = listActiveLessons(input.projectSlug);
-  const query = input.turnActions.join("\n");
-  if (!lessons.length || !query) return { notes: [], drafts: [], counters: [] };
+  // 每条 action 单独成一个 query(去掉前缀噪音保留命令本体)
+  const queries = input.turnActions.map((a) => a.replace(/^(bash: |bash! |read |edit |write |task |retain )/, "")).filter((q) => q.length >= 3);
+  if (!lessons.length || !queries.length) return { notes: [], drafts: [], counters: [] };
   const t = rer.tokenizer as { (a: string, b: { text_pair: string; padding: boolean; truncation: boolean }): unknown };
   const m = rer.model as { (inputs: unknown): Promise<{ logits: { data: Float32Array } }> };
   const notes: AdvisorNote[] = [];
@@ -122,15 +124,21 @@ async function localRerankLessons(input: AdvisorInput): Promise<AdvisorResult | 
   for (const l of lessons) {
     if (input.detectorHits.includes(l.id)) continue;
     const doc = `${l.title}: ${(l.advice ?? "").replace(/\s+/g, " ").slice(0, 120)}`;
-    try {
-      const inputs = t(query, { text_pair: doc, padding: true, truncation: true });
-      const out = await m(inputs);
-      const v = out.logits.data[0];
-      if (v > LOCAL_RERANK_THRESHOLD) {
-        notes.push({ severity: l.severity, kind: "lesson-hit", text: `本地判别命中: ${l.title}`, lessonId: l.id });
-        counters.push({ id: l.id, field: "hit", delta: 1 });
-      }
-    } catch { /* 单条失败跳过, 不影响整体 */ }
+    let best = -Infinity;
+    for (const q of queries) {
+      try {
+        const inputs = t(q, { text_pair: doc, padding: true, truncation: true });
+        const out = await m(inputs);
+        const v = out.logits.data[0];
+        if (v > best) best = v;
+      } catch { /* 单对失败跳过 */ }
+    }
+    if (best > LOCAL_RERANK_THRESHOLD) {
+      notes.push({ severity: l.severity, kind: "lesson-hit", text: `本地判别命中: ${l.title}`, lessonId: l.id });
+      counters.push({ id: l.id, field: "hit", delta: 1 });
+    } else if (best > LOCAL_RERANK_WEAK) {
+      counters.push({ id: l.id, field: "recall", delta: 1 }); // 弱信号: 只记 recall 不注入, 供周报复盘调阈值
+    }
   }
   return { notes, drafts: [], counters };
 }

@@ -5,7 +5,7 @@ set -o pipefail
 cd "$(dirname "$0")"
 FILTER='Warning\|--trace\|ExperimentalWarning'
 fail=0
-for t in test-lessons-v5 test-v5-load test-v5-e2e test-v5-dsh; do
+for t in test-lessons-v5 test-v5-load test-v5-e2e test-v5-dsh test-v5-rule; do
   TMPD=$(mktemp -d)
   export CARLIBER_STATE_DIR="$TMPD"
   # facts.db/tasks.db 用真实库 schema 建空表(多表, 手建追不完); lessons.db 由 store.ts migrate 自建
