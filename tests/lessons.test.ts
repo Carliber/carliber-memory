@@ -100,10 +100,16 @@ const autoUp = L.insertLesson({ title: "语义失败不再自动常驻", advice:
 L.recordFailure(autoUp.id, "x");
 const ar1 = L.autoResident(scope);
 t("v7 常驻门槛: semantic failure≥1 不再自动常驻", !ar1.on.includes(autoUp.id) && L.getLesson(autoUp.id)!.delivery === "semantic");
-const autoDown = L.insertLesson({ title: "常驻自动卸探针", advice: "先核对目标", severity: "medium", scope, origin: "correction", resident: true });
+const autoDown = L.insertLesson({ title: "用户明确常驻不自动卸探针", advice: "先核对目标", severity: "medium", scope, origin: "correction", resident: true });
 getDb().prepare("UPDATE records SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 31 * 86400000).toISOString(), autoDown.id);
 const ar2 = L.autoResident(scope);
-t("常驻 30 天零 failure hit<5 -> 自动卸常驻", ar2.off.includes(autoDown.id) && L.getLesson(autoDown.id)!.delivery === "semantic");
+t("用户明确要求(resident=true -> user_resident)的常驻不被 30 天自动卸", !ar2.off.includes(autoDown.id) && L.getLesson(autoDown.id)!.delivery === "always");
+getDb().prepare("INSERT INTO records(id, kind, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,?,1)")
+  .run("l:legacy-always", "lesson", scope, "active", "旧常驻自动卸探针", "先核对目标",
+    JSON.stringify({ trigger: { type: "semantic" }, delivery: "always", severity: "medium", origin: "correction" }),
+    JSON.stringify({ hit: 0, failure: 0, recall: 0 }), new Date(Date.now() - 31 * 86400000).toISOString());
+const ar3 = L.autoResident(scope);
+t("无 user_resident 标记的旧常驻 30 天零 failure hit<5 -> 自动卸常驻", ar3.off.includes("l:legacy-always") && L.getLesson("l:legacy-always")!.delivery === "semantic");
 
 // ---- 装载预算 / 常驻不淘汰 ----
 for (let i = 0; i < 6; i++) {

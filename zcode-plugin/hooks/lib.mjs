@@ -5,7 +5,7 @@
  * 软注入 queue -> 下次 UserPromptSubmit 以 additionalContext flush; 无 SessionEnd -> Stop 刷新交接, ended_at 由下次开账 backfillStale 补。
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { STATE_DIR } from "../../extension/core/base.ts";
 import { resolveScope } from "../../extension/core/scope.ts";
 import {
@@ -16,6 +16,9 @@ import { buildSegment, hardGateReason } from "../../extension/core/compile.ts";
 import { buildOpenSection, applyShown } from "../../extension/core/snapshot.ts";
 import { judgeSemantic } from "../../extension/core/judge.ts";
 import { buildPrefetch } from "../../extension/core/prefetch.ts";
+import { ingestLiveMessage } from "../../extension/core/messages.ts";
+import { zcodeSessionKey } from "../../extension/core/paths.ts";
+import { metaSet } from "../../extension/core/store.ts";
 import { insertLesson, recordFailure, recordHit, applySemanticOutcome, lessonSweep, lessonSweepDue } from "../../extension/core/lessons.ts";
 import { logAction } from "../../extension/core/actions.ts";
 import { ensureSession, backfillStale, recordMaterial, settleSession } from "../../extension/core/handoff.ts";
@@ -61,7 +64,7 @@ export function extractExitCode(result) {
 }
 
 // ---------- 会话状态文件 ----------
-export function ledgerKey(cwd) { return `zcode:${basename(cwd || "global")}`; }
+export function ledgerKey(cwd) { return zcodeSessionKey(cwd); }
 const stateDir = () => join(STATE_DIR, "zcode");
 function statePath(sessionId) {
   const safe = String(sessionId).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100) || "anon";
@@ -125,10 +128,15 @@ export function flushQueue(st) {
 export function onUserPrompt(st, prompt) {
   const ss = getSS(st);
   if (prompt) {
-    observeUserMessage(ss, String(prompt));
+    const r = observeUserMessage(ss, String(prompt));
     setSS(st, ss);
     try { recordMaterial(st.key, st.cwd, { userMsg: String(prompt) }); } catch { /* 忽略 */ }
+    try {
+      metaSet(`zcode_lastuser:${st.key}`, String(prompt).slice(0, 2000));
+      metaSet(`zcode_corr:${st.key}`, r.correction ? "1" : "0");
+    } catch { /* 忽略 */ }
     try { const pf = buildPrefetch(String(prompt), { scope: st.scope }); if (pf) queueInject(st, pf); } catch { /* 忽略 */ }
+    try { ingestLiveMessage(st.key, { role: "user", text: String(prompt) }); } catch { /* 忽略 */ }
   }
   ss.runSegments = 0;
   setSS(st, ss);
@@ -146,7 +154,6 @@ export function onPreTool(st, tool, args) {
   }
   const r = observeToolStart(ss, tool, args);
   if (r.artifact) { try { recordMaterial(st.key, st.cwd, { artifact: r.artifact }); } catch { /* 忽略 */ } }
-  if (tool === "memorize-lesson") ss.lastDraftAt = Date.now();
   setSS(st, ss);
   return null;
 }
@@ -165,11 +172,12 @@ export function resetCompact(st) {
   setSS(st, ss);
 }
 
-const DRAFT_GUARD_MS = 0;
-
 export async function onStop(st, lastAssistantMessage) {
   const ss = getSS(st);
-  if (lastAssistantMessage) { try { recordMaterial(st.key, st.cwd, { assistantMsg: String(lastAssistantMessage) }); } catch { /* 忽略 */ } }
+  if (lastAssistantMessage) {
+    try { recordMaterial(st.key, st.cwd, { assistantMsg: String(lastAssistantMessage) }); } catch { /* 忽略 */ }
+    try { ingestLiveMessage(st.key, { role: "assistant", text: String(lastAssistantMessage) }); } catch { /* 忽略 */ }
+  }
   const actions = ss.turnActions.splice(0);
   if (actions.length) {
     ss.recentActions.push(...actions);

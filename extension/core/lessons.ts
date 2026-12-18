@@ -142,7 +142,8 @@ export interface GateResult { ok: boolean; reason?: string; dupOf?: string }
 /** 规范化(去空白/标点/小写) */
 const normText = (s: string) => String(s ?? "").replace(/[\s\p{P}]/gu, "").toLowerCase();
 /** 可执行线索: 命令/path/「先…再…」/禁/必须 等 (v7 门禁) */
-const EXECUTABLE_RE = /(先.{0,30}再|[\/\\][\w.\-]+|\b(?:node|npm|git|svn|bash|grep|read|edit|write|task|recall|retain|diary|project|context_note|mvn|rm)\b|禁|必须|不得|不要|别|只|检查|确认|列出|调用|执行|核对|备份|改|写|读|删|跑)/;
+/** 可执行线索: 命令/path/「先…再…」/禁/必须/具体动作(两字以上); 修 F1.4: 不再收单字 别/只/改/写/读/删/跑(空泛句「下次别这样了」不得过) */
+const EXECUTABLE_RE = /(先.{0,30}再|[\/\\][\w.\-]+|\b(?:node|npm|git|svn|bash|grep|read|edit|write|task|recall|retain|diary|project|context_note|mvn|rm)\b|禁|必须|不得|不要|务必|检查|确认|列出|调用|执行|核对|备份|修改|读取|写入|删除|先查|先读|不能)/;
 
 /** advice 与最近一条用户消息规范化 bigram Dice >= 0.6 -> 视为复述原话 */
 export function adviceRestatesUser(advice: string, lastUserMessage?: string): boolean {
@@ -251,7 +252,7 @@ export function insertLesson(input: InsertLessonInput): InsertLessonResult {
   const id = `l:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   insertRec({
     id, kind: "lesson", scope: input.scope, status: "active", title, body: advice,
-    data: { trigger, delivery, severity, origin, promotedAt: [], criticalCandidate: cc, ...(input.writerModel ? { writer_model: input.writerModel } : {}) },
+    data: { trigger, delivery, severity, origin, promotedAt: [], criticalCandidate: cc, ...(input.writerModel ? { writer_model: input.writerModel } : {}), ...(input.resident ? { user_resident: true } : {}) },
     counters: { hit: 0, failure: 0, recall: 0 }, actor: origin,
   });
   logAction(input.scope, "lesson_new", title);
@@ -337,7 +338,7 @@ export function autoResident(scope: string): { on: string[]; off: string[] } {
     if (l.delivery === "always") {
       const anchor = Date.parse(l.created_at) || Date.now();
       const quiet = Date.now() - anchor >= DORMANT_DAYS * 86_400_000;
-      if (quiet && f === 0 && h < 5 && l.origin !== "user" && l.severity !== "critical") {
+      if (quiet && f === 0 && h < 5 && l.origin !== "user" && l.severity !== "critical" && !r.data?.user_resident) {
         const delivery: Delivery = l.trigger.type === "semantic" ? "semantic" : "hit";
         updateRec(l.id, { data: { ...(getRec(l.id)!.data ?? {}), delivery } }, { type: "record.resident_off" });
         logAction(l.scope, "resident_off", `「${l.title}」不再每轮提醒`);

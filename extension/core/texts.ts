@@ -40,7 +40,7 @@ export function projectsText(argsStr: string): string {
   const name = rest[0];
   const kind = body.match(/--kind\s+(\w+)/)?.[1];
   if (kind && !PROJECT_KINDS.includes(kind)) return "--kind 须为 work|personal|infra|misc";
-  if (!name || !PROJECT_SLUG_RE.test(name)) return `项目名只允许字母数字 _ - . : ${name ?? ""}`;
+  if (!name || !PROJECT_SLUG_RE.test(name)) return `项目名只允许字母(含中文)/数字/_.-: ${name ?? ""}`;
   const desc = body.match(/--desc\s+("[^"]*"|[^-][^\s]*(?:\s+(?!-)[^\s]+)*)/)?.[1]?.replace(/^"|"$/g, "") ?? null;
   const aliases = (body.match(/--(?:alias|names)\s+(\S+)/)?.[1] ?? null)?.split(",").map((s) => s.trim()).filter(Boolean) ?? null;
   const paths = body.match(/--path\s+(\S+)/)?.[1]?.split(",").map((s) => s.trim()).filter(Boolean) ?? null;

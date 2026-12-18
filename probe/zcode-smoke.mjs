@@ -72,13 +72,15 @@ const stRaw2 = JSON.parse((await import("node:fs")).readFileSync(stateFile, "utf
 const row = H.getSessionRow(stRaw2.key);
 ok(!!row && !!row.handoff, "Stop 刷新会话交接落 sessions 表");
 
-// 8. MCP: initialize / tools/list 7 工具 / tools/call
+// 8. MCP: initialize / tools/list 8 工具 / tools/call
+runHook("prompt.mjs", { session_id: sid, cwd, prompt: "你为什么要乱改文件" });
 const mcpInput = [
   JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
   JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
   JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "retain", arguments: { content: "zcode mcp 写入的探针事实" } } }),
   JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "recall", arguments: { query: "探针事实" } } }),
   JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }),
+  JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memorize-lesson", arguments: { title: "zcode 复述探针", advice: "你为什么要乱改文件", severity: "low", keywords: ["zzzcfix"] } } }),
 ].join("\n") + "\n";
 const mcp = spawnSync(process.execPath, [join(ROOT, "zcode-plugin/mcp-server.mjs")], { input: mcpInput, encoding: "utf8", env: process.env, cwd });
 const mcpLines = (mcp.stdout ?? "").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -89,6 +91,9 @@ ok(toolNames.length === 8 && toolNames.includes("memorize-lesson") && toolNames.
 ok(String(byId.get(3)?.result?.content?.[0]?.text ?? "").includes("已记住"), "MCP tools/call retain 写库");
 ok(String(byId.get(4)?.result?.content?.[0]?.text ?? "").includes("探针事实"), "MCP tools/call recall 五类检索命中");
 ok(!!byId.get(5)?.result, "MCP ping");
+ok(String(byId.get(6)?.result?.content?.[0]?.text ?? "").includes("复述"), "MCP memorize-lesson 经 meta 读到 lastUserMessage -> 复述被拒");
+const zcMsgs = (await import(`${ROOT}extension/core/base.ts`)).getDb().prepare("SELECT role, count(*) n FROM messages WHERE session_key = ? GROUP BY role").all(stRaw2.key);
+ok(zcMsgs.some((r) => r.role === "user") && zcMsgs.some((r) => r.role === "assistant"), "ZCode hooks 实时消息入库 messages");
 
 console.log(failed ? `\nZCODE SMOKE FAILED (${failed})` : "\nZCODE SMOKE ALL PASS");
 process.exit(failed ? 1 : 0);

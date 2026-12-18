@@ -5,12 +5,11 @@
  * 脱敏: 自家注入段前缀 / 凭据短 ASCII 行整条不入; assistant 行逐轮带 model/provider/usage。
  * 存法: 单库单表 (不是每会话一张表); UNIQUE(session_key, seq) 幂等。
  */
-import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { createInterface } from "node:readline";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getDb, INJECT_PREFIX_RE, isSensitiveText, localDate, now } from "./base.ts";
 import { piSessionsDir, sessionJsonlPath } from "./paths.ts";
-import { tx } from "./store.ts";
+import { metaDel, metaSet, tx } from "./store.ts";
 
 export interface ExtractedMessage {
   seq: number; ts: string; tsRaw: string; role: "user" | "assistant" | "model_change";
@@ -119,6 +118,59 @@ export function ingestSessionMessages(sessionKey: string, cwd: string, jsonlPath
   return inserted;
 }
 
+/** 宿主实时消息入库(非 pi jsonl 的 DSH/ZCode): seq 自增, 末条同 role 同 text 跳过防 Stop 重复, 脱敏同 jsonl */
+export function ingestLiveMessage(
+  sessionKey: string,
+  input: { role: "user" | "assistant"; text: string; ts?: string; model?: string | null; provider?: string | null },
+): boolean {
+  if (!sessionKey) return false;
+  const raw = String(input.text ?? "").trim();
+  if (!raw) return false;
+  if (input.role === "user" && (INJECT_PREFIX_RE.test(raw) || isSensitiveText(raw))) return false;
+  if (input.role === "assistant" && isSensitiveText(raw)) return false;
+  const text = raw.slice(0, 20000);
+  const db = getDb();
+  const last = db.prepare("SELECT role, text FROM messages WHERE session_key = ? ORDER BY seq DESC LIMIT 1")
+    .get(sessionKey) as { role: string; text: string } | undefined;
+  if (last && last.role === input.role && last.text === text) return false;
+  const maxRow = db.prepare("SELECT COALESCE(MAX(seq), -1) m FROM messages WHERE session_key = ?").get(sessionKey) as { m: number } | undefined;
+  const seq = Number(maxRow?.m ?? -1) + 1;
+  const ts = input.ts ? isoOf(input.ts) : now();
+  try {
+    db.prepare(
+      `INSERT OR IGNORE INTO messages(session_key, seq, ts, local_date, role, text, model, provider, in_tokens, out_tokens, stop_reason)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(sessionKey, seq, ts, localDate(ts), input.role, text, input.model ?? null, input.provider ?? null, null, null, null);
+  } catch { return false; }
+  syncSessionModelMix(sessionKey);
+  return true;
+}
+
+/** 入库失败标记(settle catch 处写): 下次 backfillStale 重试, 修 F2.3 失败会话永久缺消息 */
+export function markPendingMessage(sessionKey: string): void {
+  try { metaSet(`msg_pending:${sessionKey}`, now()); } catch { /* 观测尽力 */ }
+}
+
+/** 重试待补消息的会话(仅限 pi jsonl 存在的); 成功或会话/chunk 源不存在则清标记 */
+export function retryPendingMessages(limit = 5): number {
+  const db = getDb();
+  const rows = db.prepare("SELECT key FROM meta WHERE key LIKE 'msg_pending:%' ORDER BY val LIMIT ?").all(limit) as unknown as Array<{ key: string }>;
+  let ok = 0;
+  for (const r of rows) {
+    const key = String(r.key).slice("msg_pending:".length);
+    try {
+      const s = db.prepare("SELECT cwd FROM sessions WHERE session_key = ?").get(key) as { cwd: string | null } | undefined;
+      if (!s) { metaDel(String(r.key)); continue; }
+      const jp = sessionJsonlPath(s.cwd ?? "", key);
+      if (!existsSync(jp)) { metaDel(String(r.key)); continue; }
+      ingestSessionMessages(key, s.cwd ?? "", jp);
+      metaDel(String(r.key));
+      ok++;
+    } catch { /* 保留标记下次再试 */ }
+  }
+  return ok;
+}
+
 /** sessions.model_mix / last_model 汇总(从 messages 的 assistant 行) */
 export function syncSessionModelMix(sessionKey: string): { mix: Record<string, number>; last: string | null } {
   const db = getDb();
@@ -147,6 +199,26 @@ function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
+function toMessageRow(r: Record<string, unknown>): MessageRow & { cwd: string | null } {
+  return {
+    id: Number(r.id), session_key: String(r.session_key), seq: Number(r.seq), ts: String(r.ts), local_date: String(r.local_date),
+    role: String(r.role), text: String(r.text ?? ""), model: r.model == null ? null : String(r.model),
+    provider: r.provider == null ? null : String(r.provider),
+    in_tokens: r.in_tokens == null ? null : Number(r.in_tokens), out_tokens: r.out_tokens == null ? null : Number(r.out_tokens),
+    stop_reason: r.stop_reason == null ? null : String(r.stop_reason),
+    cwd: r.cwd == null ? null : String(r.cwd),
+  };
+}
+
+function termCondition(t: string, params: unknown[]): string {
+  if (t.length >= 3) {
+    params.push(`"${t.replace(/"/g, '""')}"`);
+    return "m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)";
+  }
+  params.push(`%${escapeLike(t)}%`);
+  return "m.text LIKE ? ESCAPE '\\'";
+}
+
 /** 全文检索(对话原文): trgm>=3 用 FTS5 trigram, 2 字及以下回退 LIKE; 多词 AND */
 export function searchMessages(query: string, limit = 5): Array<MessageRow & { cwd: string | null }> {
   const terms = query.trim().split(/\s+/).filter(Boolean).slice(0, 6);
@@ -154,26 +226,62 @@ export function searchMessages(query: string, limit = 5): Array<MessageRow & { c
   const db = getDb();
   const conds: string[] = [];
   const params: unknown[] = [];
-  for (const t of terms) {
-    if (t.length >= 3) {
-      conds.push("m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)");
-      params.push(`"${t.replace(/"/g, '""')}"`);
-    } else {
-      conds.push("m.text LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLike(t)}%`);
-    }
-  }
+  for (const t of terms) conds.push(termCondition(t, params));
   const sql = `SELECT m.*, s.cwd FROM messages m LEFT JOIN sessions s ON s.session_key = m.session_key
     WHERE ${conds.join(" AND ")} ORDER BY m.ts DESC LIMIT ?`;
   const rows = db.prepare(sql).all(...params, limit) as unknown as Array<Record<string, unknown>>;
-  return rows.map((r) => ({
-    id: Number(r.id), session_key: String(r.session_key), seq: Number(r.seq), ts: String(r.ts), local_date: String(r.local_date),
-    role: String(r.role), text: String(r.text ?? ""), model: r.model == null ? null : String(r.model),
-    provider: r.provider == null ? null : String(r.provider),
-    in_tokens: r.in_tokens == null ? null : Number(r.in_tokens), out_tokens: r.out_tokens == null ? null : Number(r.out_tokens),
-    stop_reason: r.stop_reason == null ? null : String(r.stop_reason),
-    cwd: r.cwd == null ? null : String(r.cwd),
-  }));
+  return rows.map(toMessageRow);
+}
+
+/** 多词 OR 召回 + 命中词数排序(中文长句拆 bigram 后靠它, 修 F1.3): terms 任一命中即候选, 命中多者优先 */
+export function searchMessagesRanked(termsIn: string[], limit = 5): Array<MessageRow & { cwd: string | null }> {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const raw of termsIn) {
+    const t = String(raw ?? "").trim();
+    if (t.length < 2 || seen.has(t.toLowerCase())) continue;
+    seen.add(t.toLowerCase());
+    terms.push(t);
+    if (terms.length >= 12) break;
+  }
+  if (!terms.length) return [];
+  const db = getDb();
+  const conds: string[] = [];
+  const params: unknown[] = [];
+  for (const t of terms) conds.push(termCondition(t, params));
+  const poolSize = Math.max(limit * 20, 100);
+  const sql = `SELECT m.*, s.cwd FROM messages m LEFT JOIN sessions s ON s.session_key = m.session_key
+    WHERE (${conds.join(" OR ")}) ORDER BY m.ts DESC LIMIT ?`;
+  const rows = db.prepare(sql).all(...params, poolSize) as unknown as Array<Record<string, unknown>>;
+  const lowTerms = terms.map((t) => t.toLowerCase());
+  const scored = rows.map((r) => {
+    const row = toMessageRow(r);
+    const hay = row.text.toLowerCase();
+    let hits = 0;
+    for (const t of lowTerms) if (hay.includes(t)) hits++;
+    return { row, hits };
+  });
+  scored.sort((a, b) => b.hits - a.hits || (a.row.ts < b.row.ts ? 1 : a.row.ts > b.row.ts ? -1 : 0));
+  return scored.slice(0, limit).map((s) => s.row);
+}
+
+/** 对话检索词: 空格分词; 整句无空格中文长词(≥4)扩相邻 bigram 以支持任意子串召回 */
+export function messageQueryTerms(query: string): string[] {
+  const base = query.trim().split(/\s+/).filter(Boolean).slice(0, 6);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (s: string) => {
+    const k = s.toLowerCase();
+    if (k.length < 2 || seen.has(k)) return;
+    seen.add(k);
+    out.push(k);
+  };
+  for (const t of base) push(t);
+  if (base.length === 1 && base[0].length >= 4 && /[\u4e00-\u9fff]/.test(base[0])) {
+    const s = base[0];
+    for (let i = 0; i < s.length - 1; i++) push(s.slice(i, i + 2));
+  }
+  return out.slice(0, 12);
 }
 
 /** 今日模型用量汇总: [{model, n}] (按 assistant 行) */
@@ -227,10 +335,3 @@ function firstSessionCwd(jsonlPath: string): string {
   return "";
 }
 
-/** 流式扫一遍(大文件也不全读内存) —— 目前解析用 readFileSync, 单文件最大 ~100MB 可接受 */
-export async function countJsonlLines(jsonlPath: string): Promise<number> {
-  let n = 0;
-  const rl = createInterface({ input: createReadStream(jsonlPath, { encoding: "utf8" }), crlfDelay: Infinity });
-  for await (const _ of rl) n++;
-  return n;
-}

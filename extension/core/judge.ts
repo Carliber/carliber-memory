@@ -1,5 +1,5 @@
 /**
- * judge.ts — 本地判别(离线 bge-reranker, 零远程模型) + 确定性模板起草 (v6 §6.2 §6.3)
+ * judge.ts — 本地判别(离线 bge-reranker, 零远程模型; 起草已改由当前 agent 调 memorize-lesson, 无模板兜底)
  * 模型缺失 -> 语义通道禁用(不报错); 永远不含远程 HTTP 调用。
  */
 import { homedir } from "node:os";

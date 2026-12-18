@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
  * zcode-plugin/mcp-server.mjs — 通用 MCP 接入层(v7): 裸 JSON-RPC stdio, 8 工具(逻辑全在 extension/core)
- * 用法: node mcp-server.mjs (cwd 作为项目上下文; 台账 key=zcode:<basename(cwd)>)
+ * 用法: node mcp-server.mjs (cwd 作为项目上下文; 台账 key=zcode:<cwd hash>)
  */
 import { createInterface } from "node:readline";
-import { basename } from "node:path";
 import { resolveScope, projectAction } from "../extension/core/scope.ts";
+import { zcodeSessionKey } from "../extension/core/paths.ts";
+import { metaGet } from "../extension/core/store.ts";
 import { ensureSession } from "../extension/core/handoff.ts";
 import { searchAll } from "../extension/core/recall.ts";
 import { archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "../extension/core/facts.ts";
@@ -15,7 +16,7 @@ import { executeTaskAction } from "../extension/core/tasks.ts";
 const cwd = process.cwd();
 const sc = resolveScope(cwd);
 const slug = sc.scope;
-const key = `zcode:${basename(cwd || "global")}`;
+const key = zcodeSessionKey(cwd);
 try { ensureSession(key, cwd); } catch { /* 忽略 */ }
 
 const TOOLS = [
@@ -63,7 +64,7 @@ const TOOLS = [
   },
   {
     name: "recall",
-    description: "找东西的唯一入口, 五类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。",
+    description: "找东西的唯一入口, 七类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训 / 项目 / 对话原文(messages 全文)。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。architecture/设计/重写后 也先 recall。",
     inputSchema: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string" } } },
     execute: (a) => searchAll(String(a.query ?? ""), { scope: slug }),
   },
@@ -110,7 +111,7 @@ const TOOLS = [
   },
   {
     name: "memorize-lesson",
-    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入。行为准则类(无命令触发词)自动常驻每轮提醒。",
+    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入。只有用户说了「以后每次都提醒」才传 resident=true 常驻每轮; 无命令词不是常驻理由(语义通道按相关度命中)。",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["title", "advice"],
       properties: {
@@ -120,9 +121,12 @@ const TOOLS = [
       },
     },
     execute: (a) => {
+      const lastUser = metaGet(`zcode_lastuser:${key}`) ?? undefined;
+      const corr = metaGet(`zcode_corr:${key}`) === "1";
       const r = insertLesson({
         title: String(a.title), advice: String(a.advice), severity: String(a.severity ?? "medium"),
-        keywords: a.keywords, resident: a.resident === true, scope: slug, origin: a.resident ? "correction" : "agent",
+        keywords: a.keywords, resident: a.resident === true, scope: slug,
+        origin: a.resident || corr ? "correction" : "agent", lastUserMessage: lastUser,
       });
       if (!r.ok) {
         const dup = r.dupOf ? getLesson(r.dupOf) : undefined;

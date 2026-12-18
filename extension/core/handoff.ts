@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import { basename } from "node:path";
 import { getDb, INJECT_PREFIXES, isSensitiveText, localTime, now } from "./base.ts";
 import { listRecs } from "./store.ts";
-import { ingestSessionMessages } from "./messages.ts";
+import { ingestSessionMessages, markPendingMessage, retryPendingMessages } from "./messages.ts";
 import { logAction } from "./actions.ts";
 import { resolveScope } from "./scope.ts";
 import { sessionJsonlPath } from "./paths.ts";
@@ -235,7 +235,7 @@ export async function settleSession(key: string, cwd: string, opts: { final?: bo
   ).run(...args, JSON.stringify(h), JSON.stringify(h.artifacts), dirty, JSON.stringify(m), now(), key);
   // v7: 会话逐轮消息入库(messages 单表) + 模型归属汇总(model_mix)
   if (existsSync(jp)) {
-    try { ingestSessionMessages(key, cwd, jp); } catch { /* 下次 */ }
+    try { ingestSessionMessages(key, cwd, jp); } catch { markPendingMessage(key); }
   }
   return h;
 }
@@ -365,5 +365,11 @@ export async function backfillStale(excludeKey: string): Promise<number> {
       n++;
     } catch { /* 下次再试 */ }
   }
+  await retryPendingMessagesOnce();
   return n;
+}
+
+/** 上次入库失败的会话补录(修 F2.3; 不阻断开账) */
+async function retryPendingMessagesOnce(): Promise<void> {
+  try { retryPendingMessages(); } catch { /* 下次再试 */ }
 }

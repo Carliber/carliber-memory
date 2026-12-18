@@ -31,7 +31,6 @@ export interface SessionState {
   lastUserMessage: string; correctionThisRun: boolean;
   lastRunInjected: string[]; runInjected: string[];
   injectedFacts: string[];
-  lastDraftAt: number;
   detector: DetectorState;
   pendingNotes: string[];
   compacting: boolean;
@@ -46,7 +45,6 @@ export function newSessionState(sessionKey: string, cwd: string, scope: string):
     turnActions: [], recentActions: [], turnHits: [], hitTriggers: {},
     lastUserMessage: "", correctionThisRun: false,
     lastRunInjected: [], runInjected: [], injectedFacts: [],
-    lastDraftAt: 0,
     detector: { readPaths: [], writtenPaths: [], editStreaks: [], actionStreak: 0, sawTaskCall: false, lastPrompt: "" },
     pendingNotes: [], compacting: false, startedAt: Date.now(), lastRiskNoteAt: 0,
   };

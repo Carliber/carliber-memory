@@ -8,7 +8,7 @@ import { activeFacts } from "./facts.ts";
 import { listRecs } from "./store.ts";
 import { recToLesson } from "./lessons.ts";
 import { listProjects } from "./scope.ts";
-import { searchMessages } from "./messages.ts";
+import { searchMessagesRanked } from "./messages.ts";
 import { localDate } from "./base.ts";
 
 export const PREFETCH_BUDGET = 600;
@@ -90,17 +90,18 @@ export function buildPrefetch(query: string, opts: { scope: string }): string | 
     if (score >= 2) cands.push({ score: score - 1, line: `[教训] ${l.title} — ${l.advice.replace(/\s+/g, " ").slice(0, 80)}` });
   }
 
-  // 4) 日记(近 3 天, 同 scope/none)
+  // 4) 日记(近 3 天, 同 scope/none/global)
   for (const r of listRecs("diary", { statuses: ["active"] })) {
+    if (r.scope !== "global" && r.scope !== "none" && r.scope !== opts.scope) continue;
     const d = r.data ?? {};
     if (d.local_date && String(d.local_date) < localDate(new Date(Date.now() - 3 * 86_400_000).toISOString())) continue;
     const score = countHits(terms, `${r.title} ${d.outcome ?? ""}`);
     if (score >= 2) cands.push({ score: score - 2, line: `[日记] ${d.local_date ?? ""} ${r.title}` });
   }
 
-  // 5) 对话原文(messages_fts)
+  // 5) 对话原文(messages_fts): 用已抽 terms 做 OR 召回+排序(中文长句整句做 FTS 短语几乎不命中)
   try {
-    for (const m of searchMessages(q, 3)) {
+    for (const m of searchMessagesRanked(terms.slice(0, 12), 3)) {
       if (!m.text) continue;
       cands.push({ score: countHits(terms, m.text) + 1, line: `[对话 ${m.local_date}${m.model ? ` ${m.model}` : ""}] ${m.role === "user" ? "用户" : "助手"}: ${m.text.replace(/\s+/g, " ").slice(0, 90)}` });
     }

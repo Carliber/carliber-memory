@@ -1,5 +1,5 @@
 /**
- * recall.ts — 五类检索唯一入口 (v6 §10): 会话 / 任务 / 日记 / facts / 教训
+ * recall.ts — 七类检索唯一入口 (v6 §10 + v7): 会话 / 任务 / 日记 / facts / 教训 / 项目 / 对话原文
  * 每类 ≤5; 空格分词 OR 候选; 命中词多者优先; 会话给 jsonl 绝对路径; facts 命中 recall++(恢复曝光)。
  */
 import { existsSync } from "node:fs";
@@ -10,7 +10,7 @@ import { recToLesson } from "./lessons.ts";
 import { recToTask } from "./tasks.ts";
 import { sessionJsonlPath } from "./paths.ts";
 import { listProjects } from "./scope.ts";
-import { formatModelMix, searchMessages } from "./messages.ts";
+import { formatModelMix, messageQueryTerms, searchMessagesRanked } from "./messages.ts";
 
 const cut = (s: unknown, n: number) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 const termsOf = (q: string) => q.trim().split(/\s+/).filter(Boolean).map((t) => t.toLowerCase());
@@ -116,8 +116,8 @@ export function searchAll(query: string, opts: { scope: string; limitPerKind?: n
     }
   }
 
-  // 7. 对话原文(v7 messages_fts)
-  const msgRows = searchMessages(q, lim);
+  // 7. 对话原文(v7 messages_fts; 长中文句拆 bigram 做 OR 召回+命中数排序)
+  const msgRows = searchMessagesRanked(messageQueryTerms(q), lim);
   if (msgRows.length) {
     out.push("【对话原文】");
     for (const m of msgRows) {

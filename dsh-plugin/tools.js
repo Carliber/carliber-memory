@@ -1,5 +1,5 @@
 /**
- * dsh-plugin/tools.js — 7 工具 DSH 注册(v6; 参数=JSON Schema 子集, 逻辑全在 core)
+ * dsh-plugin/tools.js — 10 工具 DSH 注册(v7; 参数=JSON Schema 子集, 逻辑全在 core)
  */
 import { resolveScope, projectAction } from "../extension/core/scope.ts";
 import { searchAll } from "../extension/core/recall.ts";
@@ -36,7 +36,7 @@ export function registerTools(ctx) {
       const st = getSt(exec?.agent);
       const key = st?.key ?? "ephemeral";
       const cwd = st?.cwd ?? process.cwd();
-      return { text: executeTaskAction(args, { key, cwd }) };
+      return { text: executeTaskAction(args, { key, cwd, writerModel: st?.currentModel }) };
     },
   });
 
@@ -74,14 +74,14 @@ export function registerTools(ctx) {
     async execute(args, exec) {
       const st = getSt(exec?.agent);
       const scope = String(args.scope ?? "").trim() || st?.scope || "none";
-      const r = retainFact(String(args.content ?? ""), args.tags ?? null, scope, args.valid_until ?? null);
+      const r = retainFact(String(args.content ?? ""), args.tags ?? null, scope, args.valid_until ?? null, st?.currentModel);
       return { text: r.status === "created" ? `已记住 ${r.id} (${scope})` : `已有相近记忆 ${r.id}, 已强化, 未新建` };
     },
   });
 
   ctx.tools.register({
     name: "recall",
-    description: "找东西的唯一入口, 五类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。",
+    description: "找东西的唯一入口, 七类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训 / 项目 / 对话原文(messages 全文)。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。architecture/设计/重写后 也先 recall。",
     parameters: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", description: "关键词; 多个词空格分开" } } },
     output: OUT_TEXT,
     async execute(args, exec) {
@@ -145,13 +145,13 @@ export function registerTools(ctx) {
     async execute(args, exec) {
       const st = getSt(exec?.agent);
       const cwd = st?.cwd ?? process.cwd();
-      return { text: diaryAction(args, { key: st?.key ?? "ephemeral", projectId: resolveScope(cwd).projectId }) };
+      return { text: diaryAction(args, { key: st?.key ?? "ephemeral", projectId: resolveScope(cwd).projectId, writerModel: st?.currentModel }) };
     },
   });
 
   ctx.tools.register({
     name: "memorize-lesson",
-    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入。行为准则类(无命令触发词)自动常驻每轮提醒。keywords=能匹配 bash 命令/文件路径的 2-4 个词(给不出就不填)。",
+    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入。只有用户说了「以后每次都提醒」才传 resident=true 常驻每轮; 无命令词不是常驻理由(语义通道按相关度命中)。keywords=能匹配 bash 命令/文件路径的 2-4 个词(给不出就不填)。",
     parameters: {
       type: "object", additionalProperties: false, required: ["title", "advice"],
       properties: {
@@ -169,12 +169,12 @@ export function registerTools(ctx) {
       const r = insertLesson({
         title: String(args.title), advice: String(args.advice), severity: String(args.severity ?? "medium"),
         keywords: args.keywords, resident: args.resident === true, scope: st.scope, origin,
+        lastUserMessage: st.ss?.lastUserMessage, writerModel: st?.currentModel,
       });
       if (!r.ok) {
         const dup = r.dupOf ? getLesson(r.dupOf) : undefined;
         return { text: `未写入: ${r.reason}${dup ? `(已有「${dup.title}」)` : ""}` };
       }
-      if (st.ss) st.ss.lastDraftAt = Date.now();
       return { text: `已记下并生效: ${args.title}` };
     },
   });

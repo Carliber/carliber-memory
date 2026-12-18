@@ -42,7 +42,7 @@ function newSt(id, agent) {
   const cwd = String(agent.session.header?.cwd ?? "");
   const sc = resolveScope(cwd);
   return {
-    key: id, cwd, scope: sc.scope, projectId: sc.projectId,
+    key: id, cwd, scope: sc.scope, projectId: sc.projectId, currentModel: undefined,
     ss: newSessionState(id, cwd, sc.scope),
     pendingNotes: [], lastHandoffAt: 0, lastRiskAt: 0, agent,
   };

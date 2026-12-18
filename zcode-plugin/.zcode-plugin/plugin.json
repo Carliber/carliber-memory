@@ -1,7 +1,7 @@
 {
   "name": "carliber-memory",
   "version": "6.0.0",
-  "description": "Agent 认知存储 v6(零远程模型/单库事件源/四通道教训/会话交接/五类检索/零审批) — ZCode 宿主层, 与 pi/DSH 共用同一份数据 ~/.local/state/carliber-memory/",
+  "description": "Agent 认知存储 v7(零远程模型/单库事件源/四通道教训/会话交接/七类检索/项目台账/零审批) — ZCode 宿主层, 与 pi/DSH 共用同一份数据 ~/.local/state/carliber-memory/",
   "author": { "name": "tongxl" },
   "commands": "commands",
   "mcpServers": {

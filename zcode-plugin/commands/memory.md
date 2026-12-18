@@ -3,4 +3,4 @@ description: "查看记忆一屏(指纹/最近会话衔接/系统动作)"
 ---
 
 无参数: 调用 `mcp__carliber__recall`(query 填当前项目名)展示相关会话与记忆, 并用一句话告知: 系统会自动记下被纠正的教训、自动衔接上个会话、系统动作会在下次开口时告知, 无需审批。
-带 `find <关键词>`: 调用 `mcp__carliber__recall(query=<关键词>)` 展示五类检索结果。
+带 `find <关键词>`: 调用 `mcp__carliber__recall(query=<关键词>)` 展示七类检索结果。

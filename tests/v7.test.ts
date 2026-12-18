@@ -199,6 +199,65 @@ t("A20: 构造 5 类超量 → 长度≤4000 且计数/推送行必在", (() => 
   return r.text.length <= 4000 && r.text.includes("[教训库") && r.text.includes("[自上次以来系统做了");
 })());
 
+// ---------- v7 审查修复回归(F1.1-F1.4/F2.1-F2.3/F4.2/F5.2) ----------
+t("F1.1: 长描述+多 name 项目行 ≤200 且保留当前项目行(不再整行丢)", (() => {
+  const pidL = SC.upsertProject("longproj-v7", { kind: "work", description: "这是一段非常长的项目描述".repeat(10), names: "名称一,名称二,名称三,名称四,名称五,名称六,名称七,名称八".split(","), paths: ["/tmp/v7/long"] });
+  const line = SC.projectLoadLine("/tmp/v7/long", `p:${pidL}`);
+  const o = SN.buildOpenSection({ scope: `p:${pidL}`, sessionKey: "sV7", cwd: "/tmp/v7/long" });
+  return line.length <= 200 && line.includes("当前项目: longproj-v7") && o.text.includes("当前项目: longproj-v7");
+})());
+t("F1.1/A20: compile 直接收到超长 projectLine 也保留当前项目行", (() => {
+  const snap: any = {
+    fingerprint: "fp", resident: { list: [], hidden: 0, chars: 0 },
+    projectLine: "[项目台账] 共 1 个项目(完整 /projects)\n当前项目: x [work] — 描述" + "长".repeat(300),
+    handoffText: "", facts: { list: [], hidden: 0 }, diary: [], counts: { global: 0, project: 0, critical: 0 }, conflicts: 0, pending: { lines: [], ids: [] }, semanticOff: false,
+  };
+  const r = C.compile(snap, 4000);
+  return r.text.includes("当前项目: x") && r.text.length <= 4000;
+})());
+t("F1.2: prefetch 日记只取本 scope/none/global, 不泄漏别项目", (() => {
+  const pLeakA = SC.upsertProject("leakA-v7", { kind: "personal" });
+  const pLeakB = SC.upsertProject("leakB-v7", { kind: "personal" });
+  F.addDiary({ key: "kLeak", projectId: pLeakB, title: "别项目泄漏关键词 QuasarLeak", outcome: "别项目结果 QuasarLeak" });
+  const pf = PF.buildPrefetch("别项目泄漏 关键词 QuasarLeak 是什么", { scope: `p:${pLeakA}` });
+  return !pf || !pf.includes("QuasarLeak");
+})());
+t("F1.3: recall 无空格中文长词命中对话原文(OR+命中数排序)", (() => {
+  B.getDb().prepare("INSERT INTO messages(session_key,seq,ts,local_date,role,text) VALUES (?,?,?,?,?,?)").run("sV7long", 1, "2026-12-18T02:00:00.000Z", "2026-12-18", "user", "今天讨论了项目台账的重新设计问题");
+  const o = R.searchAll("项目台账设计", { scope: `p:${pid}` });
+  return o.includes("【对话原文】") && o.includes("重新设计");
+})());
+t("F1.3: prefetch 长中文句能走对话原文通道", (() => {
+  const pf = PF.buildPrefetch("今天讨论的项目台账设计有什么问题", { scope: `p:${pid}` });
+  return !!pf && pf.includes("[对话");
+})());
+t("F1.4: 空泛 advice「下次别这样了」被门禁拒", (() => {
+  const g = L.insertLesson({ title: "泛泛提醒门禁探针", advice: "下次别这样了", severity: "low", keywords: ["zzgatev7fix"], scope: "p:v7gate" });
+  return !g.ok && /可执行/.test(g.reason ?? "");
+})());
+t("F2.1: zcodeSessionKey 不同目录不同 key, 同目录稳定", (() => {
+  return (P as any).zcodeSessionKey("/a/proj") !== (P as any).zcodeSessionKey("/b/proj") && (P as any).zcodeSessionKey("/a/proj") === (P as any).zcodeSessionKey("/a/proj/");
+})());
+t("F2.2: ingestLiveMessage 入库+去重+model_mix", (() => {
+  const kLive = "live-v7-fix";
+  H.ensureSession(kLive, "/tmp/v7/hmisService");
+  const a = M.ingestLiveMessage(kLive, { role: "user", text: "在线入库探针文本 ZebraLive" });
+  const dup = M.ingestLiveMessage(kLive, { role: "user", text: "在线入库探针文本 ZebraLive" });
+  const b = M.ingestLiveMessage(kLive, { role: "assistant", text: "在线回复", model: "glm-5.3", provider: "zai" });
+  const mix = JSON.parse(String((H.getSessionRow(kLive) as any)?.model_mix ?? "{}"));
+  return a === true && dup === false && b === true && mix["glm-5.3"] === 1;
+})());
+t("F2.3: 入库失败标记可由 retryPendingMessages 清理", (() => {
+  M.markPendingMessage(keyV7);
+  const n = M.retryPendingMessages();
+  const left = B.getDb().prepare("SELECT count(*) n FROM meta WHERE key = ?").get(`msg_pending:${keyV7}`) as { n: number };
+  return n >= 1 && Number(left.n) === 0;
+})());
+t("F5.2: project add 允许中文名", (() => {
+  const r = SC.projectAction({ action: "add", name: "中文项目名", description: "探针" });
+  return r.includes("已注册项目") && !!SC.findProjectByName("中文项目名");
+})());
+
 console.log(`\nv7: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
 console.log("ALL PASS");

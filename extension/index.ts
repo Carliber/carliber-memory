@@ -1,7 +1,7 @@
 /**
- * carliber-memory v6 — pi 宿主层入口(只做五件事: 事件接线 · 段投递 · 工具注册(9) · 命令注册(5) · 会话键+cwd)
- * 所有判定/门禁/配额/编译/交接在 core/ 共享内核; 本文件仅存少量投递层阈值(DRAFT_GUARD_MS/HANDOFF_IDLE_MS)与送达成功记账。
- * 设计 docs/DESIGN-v6.md
+ * carliber-memory v7 — pi 宿主层入口(只做五件事: 事件接线 · 段投递 · 工具注册(10) · 命令注册(5) · 会话键+cwd)
+ * 所有判定/门禁/配额/编译/交接在 core/ 共享内核; 本文件仅存少量投递层阈值(HANDOFF_IDLE_MS)与送达成功记账。
+ * 设计 docs/DESIGN-v7.md
  */
 import { basename } from "node:path";
 import { spawn } from "node:child_process";
@@ -272,13 +272,13 @@ export default function (pi: ExtensionAPI) {
       try {
         const pf = buildPrefetch(e.prompt, { scope: st.scope });
         if (pf && e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-prefetch"] = pf;
-      } catch { /* 预取失败不阻断 */ }
+      } catch (err) { try { logAction(st.scope, "load_fail", `预取失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     }
     st.runSegments = 0;
     let res: OpenSectionResult | null = null;
     try {
       res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd });
-    } catch { res = null; }
+    } catch (err) { res = null; try { logAction(st.scope, "load_fail", `装载段编译失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     if (res) {
       if (e.systemPromptOptions?.sections) {
         if (res.text) e.systemPromptOptions.sections["carliber-memory"] = stripOuterTag(res.text);
@@ -319,7 +319,6 @@ export default function (pi: ExtensionAPI) {
     const st = state;
     const r = observeToolStart(st, e.toolName, e.args ?? {});
     if (r.artifact) { try { recordMaterial(st.sessionKey, st.cwd, { artifact: r.artifact }); } catch { /* 忽略 */ } }
-    if (e.toolName === "memorize-lesson") st.lastDraftAt = Date.now();
   });
 
   // bash 非零退出补记(仅状态码)
@@ -329,7 +328,7 @@ export default function (pi: ExtensionAPI) {
     observeToolEnd(state, e.toolName, e.result?.exitCode, !!e.result?.cancelled);
   });
 
-  // 写管线: 规则段即时 + 风险信号 + 纠正记账/模板起草 + 语义层判别(异步)
+  // 写管线: 规则段即时 + 风险信号 + 纠正信号(记账, 无模板起草) + 语义层判别(异步)
   pi.on("turn_end", async () => {
     if (!state) return;
     const st = state;
@@ -566,7 +565,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "memorize-lesson",
     label: "Memorize Lesson",
-    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入; 新生效的教训会在用户下次开口时被告知。行为准则类(没有可匹配的命令词)会自动常驻每轮提醒。keywords=能匹配 bash 命令/文件路径的 2-4 个词(给不出就不填)。",
+    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入; 新生效的教训会在用户下次开口时被告知。只有用户说了「以后每次都提醒」才传 resident=true 常驻每轮; 无命令词不是常驻理由(语义通道按相关度命中)。keywords=能匹配 bash 命令/文件路径的 2-4 个词(给不出就不填)。",
     parameters: Type.Object({
       title: Type.String({ description: "教训标题(一句话, 如 'sed -i 脚本改文件')" }),
       advice: Type.String({ description: "可执行指令, ≤3 行" }),
@@ -586,7 +585,6 @@ export default function (pi: ExtensionAPI) {
         const dup = r.dupOf ? getLesson(r.dupOf) : undefined;
         return { content: [{ type: "text", text: `未写入: ${r.reason}${dup ? `(已有「${dup.title}」)` : ""}` }], details: {} };
       }
-      state.lastDraftAt = Date.now();
       return { content: [{ type: "text", text: `已记下并生效: ${params.title}` }], details: {} };
     },
   });

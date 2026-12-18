@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** stop.mjs — ZCode Stop hook: 规则段即时/回合末注入入队 + 纠正记账/模板起草 + 本地语义判别 + 交接刷新 */
+/** stop.mjs — ZCode Stop hook: 规则段即时/回合末注入入队 + 纠正信号(无模板起草) + 本地语义判别 + 交接刷新 */
 import { runHook, loadState, saveState, bindLedger, onStop } from "./lib.mjs";
 
 await runHook(async (input) => {

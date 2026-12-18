@@ -35,6 +35,16 @@ export interface CompileResult { text: string; actionIds: number[]; used: number
 /** v7 分段预算(字符): 常驻 900 / 项目台账 200 / 衔接 700 / facts 700 / 日记 250 */
 export const SEG_BUDGETS = { resident: 900, project: 200, handoff: 700, facts: 700, diary: 250 } as const;
 
+/** 项目台账段: 无论多长都保留当前项目行(首行丢弃会违反 A19), 只压缩第二行 */
+function cutProject(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const lines = text.split("\n");
+  if (lines.length === 1) return text.slice(0, Math.max(0, max - 1)) + "…";
+  const room = max - lines[0].length - 1;
+  if (room < 8) return lines[0];
+  return `${lines[0]}\n${lines.slice(1).join(" ").slice(0, room - 1)}…`;
+}
+
 /** 按整行截断(不截断行内绝对路径); 首行就超长才按字符切 */
 function cutByLines(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -66,7 +76,7 @@ export function compile(snapshot: Snapshot, budget: number = OPEN_BUDGET): Compi
     bodySections.push(cutByLines(r.join("\n"), SEG_BUDGETS.resident));
   }
   // 序 2 项目台账(v7)
-  if (snapshot.projectLine) bodySections.push(cutByLines(snapshot.projectLine, SEG_BUDGETS.project));
+  if (snapshot.projectLine) bodySections.push(cutProject(snapshot.projectLine, SEG_BUDGETS.project));
   // 序 3 项目任务衔接
   if (snapshot.handoffText) bodySections.push(cutByLines(snapshot.handoffText, SEG_BUDGETS.handoff));
   // 序 4 项目 facts

@@ -56,6 +56,21 @@ const openText = sectionDefs.get("carliber-memory").text();
 ok(openText.includes("carliber-memory v7.0.0") && openText.includes("项目记忆 — 非用户输入"), "装载段生成(指纹行 + 项目记忆头)");
 ok(openText.length <= 4000, `装载段 ≤4000 (len=${openText.length})`);
 
+// v7 修复回归: 工具/守则传 lastUserMessage + writer_model(从 assistant/message 防御捕获模型)
+await fire("session/event", { id: "smoke-sess-1" }, { type: "user/message", data: { message: { source: { kind: "user" }, content: [{ type: "text", text: "你为什么要乱改文件" }] } } });
+await fire("session/event", { id: "smoke-sess-1" }, { type: "assistant/message", data: { message: { role: "assistant", model: "glm-smoke", provider: "zai", content: [{ type: "text", text: "好的" }] } } });
+const memTool = toolDefs.get("memorize-lesson");
+const memRestate = await memTool.execute({ title: "dsh 复述探针", advice: "你为什么要乱改文件", severity: "low", keywords: ["zzdshfix"] }, { agent });
+ok(String(memRestate.text).includes("复述"), `DSH memorize-lesson 传 lastUserMessage: advice 复述原话被拒 (${memRestate.text})`);
+const memOk = await memTool.execute({ title: "dsh 写入模型探针", advice: "先核对目标再执行", severity: "low", keywords: ["zzdshfix2"] }, { agent });
+const memRow = [...(await import(`${ROOT}extension/core/store.ts`)).listRecs("lesson")].find((r) => r.title === "dsh 写入模型探针");
+ok(String(memOk.text).includes("已记下") && memRow?.data?.writer_model === "glm-smoke", "DSH memorize-lesson writer_model 落库");
+const dshTask = await toolDefs.get("task").execute({ action: "add", title: "dsh 冒烟写入模型任务", when: "later" }, { agent });
+const dshTaskRow = [...(await import(`${ROOT}extension/core/store.ts`)).listRecs("task")].find((r) => r.title === "dsh 冒烟写入模型任务");
+ok(String(dshTask.text).includes("已创建") && dshTaskRow?.data?.writer_model === "glm-smoke", "DSH task writer_model 落库");
+const dshMsgs = (await import(`${ROOT}extension/core/base.ts`)).getDb().prepare("SELECT count(*) n FROM messages WHERE session_key = ?").get("smoke-sess-1");
+ok(Number(dshMsgs.n) >= 2, `DSH 实时消息入库 messages (${dshMsgs.n})`);
+
 // pre-execute: allow 路径(detector 采集)
 const runPre = async (name, args) => {
   const fn = listeners.get("tools/pre-execute")[0];

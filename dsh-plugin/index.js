@@ -1,5 +1,5 @@
 /**
- * dsh-plugin/index.js — DSH 宿主层入口(v6; 设计 docs/DESIGN-v6.md §12)
+ * dsh-plugin/index.js — DSH 宿主层入口(v7; 设计 docs/DESIGN-v7.md §4.10)
  * 事件映射: agent/created | tools/pre-execute | tools/result | session/event(user/message, assistant/message, turn/start, turn/end, compaction/*) | agent/disposed
  * 本文件只接线: 判定/门禁/配额/编译/交接全在 extension/core。
  */
@@ -13,6 +13,7 @@ import { buildSegment, hardGateReason } from "../extension/core/compile.ts";
 import { buildOpenSection, applyShown } from "../extension/core/snapshot.ts";
 import { judgeSemantic } from "../extension/core/judge.ts";
 import { buildPrefetch } from "../extension/core/prefetch.ts";
+import { ingestLiveMessage } from "../extension/core/messages.ts";
 import { insertLesson, recordFailure, recordHit, applySemanticOutcome, lessonSweep, lessonSweepDue } from "../extension/core/lessons.ts";
 import { ledgerText } from "../extension/core/tasks.ts";
 import { listContextNotes, renderContextSection } from "../extension/core/context.ts";
@@ -45,7 +46,7 @@ export async function apply(ctx) {
             applyShown(ss, res);
             setSS(st, ss);
             return res.text;
-          } catch { return ""; }
+          } catch (err) { try { logAction(st.scope, "load_fail", `装载段编译失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } return ""; }
         },
       });
       agent.ctx.systemPrompt.section({
@@ -97,7 +98,6 @@ export async function apply(ctx) {
       }
       const r = observeToolStart(ss, tool, args);
       if (r.artifact) { try { recordMaterial(st.key, st.cwd, { artifact: r.artifact }); } catch { /* 忽略 */ } }
-      if (tool === "memorize-lesson") ss.lastDraftAt = Date.now();
       setSS(st, ss);
     } catch { /* 插件异常不阻断工具 */ }
     return decision;
@@ -131,14 +131,20 @@ export async function apply(ctx) {
             observeUserMessage(ss, String(text));
             setSS(st, ss);
             try { recordMaterial(st.key, st.cwd, { userMsg: String(text) }); } catch { /* 忽略 */ }
-            try { st.prefetch = buildPrefetch(String(text), { scope: st.scope }) ?? ""; } catch { st.prefetch = ""; }
+            try { st.prefetch = buildPrefetch(String(text), { scope: st.scope }) ?? ""; } catch (err) { st.prefetch = ""; try { logAction(st.scope, "load_fail", `预取失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
+            try { ingestLiveMessage(st.key, { role: "user", text: String(text) }); } catch { /* 忽略 */ }
           }
           break;
         }
         case "assistant/message": {
           const m = data.message ?? data;
           const text = Array.isArray(m?.content) ? m.content.filter?.((b) => b?.type === "text").map((b) => b.text).join(" ") : "";
-          if (text) { try { recordMaterial(st.key, st.cwd, { assistantMsg: String(text) }); } catch { /* 忽略 */ } }
+          const model = typeof m?.model === "string" && m.model ? m.model : undefined;
+          if (model) st.currentModel = model;
+          if (text) {
+            try { recordMaterial(st.key, st.cwd, { assistantMsg: String(text) }); } catch { /* 忽略 */ }
+            try { ingestLiveMessage(st.key, { role: "assistant", text: String(text), model, provider: typeof m?.provider === "string" ? m.provider : undefined }); } catch { /* 忽略 */ }
+          }
           break;
         }
         case "turn/start": {

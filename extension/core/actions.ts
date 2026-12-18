@@ -7,7 +7,7 @@ import { getDb, now } from "./base.ts";
 export type ActionKind =
   | "lesson_new" | "lesson_archive" | "lesson_merge" | "lesson_promote" | "lesson_demote"
   | "resident_on" | "resident_off" | "gate_block" | "fact_conflict" | "handoff_fail" | "lesson_reject" | "sweep"
-  | "inject_fail" | "sanitize_drop";
+  | "inject_fail" | "sanitize_drop" | "load_fail";
 
 export interface ActionRow { id: number; ts: string; scope: string; kind: ActionKind; text: string; shown: boolean }
 
@@ -20,7 +20,7 @@ export function logAction(scope: string, kind: ActionKind, text: string): number
 const ORDER: ActionKind[] = [
   "gate_block", "lesson_promote", "lesson_demote", "resident_on", "resident_off", "lesson_new",
   "lesson_merge", "lesson_archive", "lesson_reject", "fact_conflict", "sweep", "handoff_fail",
-  "inject_fail", "sanitize_drop",
+  "inject_fail", "sanitize_drop", "load_fail",
 ];
 const MAX_TITLES = 4;
 

@@ -15,7 +15,8 @@ export interface Project {
 }
 
 export const PROJECT_KINDS = ["work", "personal", "infra", "misc"];
-export const PROJECT_SLUG_RE = /^[\w.-]+$/;
+export const PROJECT_SLUG_RE = /^[\p{L}\p{N}_.-]+$/u;
+export const PROJECT_LINE_BUDGET = 200;
 
 export function recToProject(r: Rec): Project {
   const d = r.data ?? {};
@@ -166,17 +167,36 @@ export function classifyProject(title: string): Project | null {
 
 // ---------- v7: 装载段项目行 + project 工具 ----------
 
-/** [项目台账] 载入行(≤200 字): 当前项目或未注册提示 + 全量项目数 */
+/** [项目台账] 载入行(≤200 字): 当前项目或未注册提示 + 全量项目数; 超预算自裁描述/又名/路径, 绝不丢当前项目行 */
 export function projectLoadLine(cwd: string, scope: string): string {
   const projects = listProjects();
   const total = `[项目台账] 共 ${projects.length} 个项目(完整 /projects)`;
   const proj = projects.find((p) => scope === `p:${p.id}`) ?? resolveProject(cwd);
   if (!proj) return `${total}\n当前目录未注册项目 — 用户告知项目名后 project add/update`;
   const others = proj.names.filter((n) => n !== proj.slug);
-  const alias = others.length ? ` (又名: ${others.slice(0, 6).join(" / ")})` : "";
-  const desc = proj.description ? ` — ${proj.description}` : "";
+  const base = `当前项目: ${proj.slug} [${proj.kind}]`;
   const path0 = proj.paths[0] ?? proj.cwd ?? cwd;
-  return `${total}\n当前项目: ${proj.slug} [${proj.kind}]${desc}${alias} · 路径: ${path0}`;
+  const avail = PROJECT_LINE_BUDGET - total.length - 1;
+  const trimTo = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, Math.max(0, n - 1))}…`);
+  let desc = proj.description ? ` — ${proj.description}` : "";
+  let alias = others.length ? ` (又名: ${others.slice(0, 6).join(" / ")})` : "";
+  let pathPart = ` · 路径: ${path0}`;
+  const fits = () => (base + desc + alias + pathPart).length <= avail;
+  if (!fits()) {
+    const room = avail - (base + alias + pathPart).length - 3;
+    desc = proj.description ? ` — ${trimTo(proj.description, Math.max(8, Math.min(60, room)))}` : "";
+  }
+  if (!fits()) {
+    const room = avail - (base + desc + pathPart).length - 9;
+    alias = others.length && room >= 4 ? ` (又名: ${trimTo(others.slice(0, 3).join(" / "), Math.min(60, room))})` : "";
+  }
+  if (!fits()) {
+    const room = avail - (base + desc + alias).length - 6;
+    pathPart = room >= 8 ? ` · 路径: ${trimTo(path0, room)}` : "";
+  }
+  let line = base + desc + alias + pathPart;
+  if (line.length > avail) line = trimTo(line, avail);
+  return `${total}\n${line}`;
 }
 
 export interface ProjectToolParams {
@@ -204,7 +224,7 @@ export function projectAction(p: ProjectToolParams, ctx: { cwd?: string; scope?:
   }
   if (action === "add") {
     const name = (p.name ?? "").trim();
-    if (!name || !PROJECT_SLUG_RE.test(name)) return `Error: 项目名只允许字母数字 _ - . : ${name}`;
+    if (!name || !PROJECT_SLUG_RE.test(name)) return `Error: 项目名只允许字母(含中文)/数字/_.-: ${name}`;
     if (listProjects().some((x) => x.slug === name)) return `Error: 项目 ${name} 已存在, 用 update`;
     const kind = p.kind && PROJECT_KINDS.includes(p.kind) ? p.kind : "misc";
     upsertProject(name, {
