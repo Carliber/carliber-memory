@@ -35,6 +35,7 @@ export function getDb(): DatabaseSync {
   mkdirSync(STATE_DIR, { recursive: true });
   const db = new DatabaseSync(DB_PATH);
   db.exec("PRAGMA journal_mode=WAL");
+  db.exec("PRAGMA synchronous=NORMAL");
   db.exec("PRAGMA busy_timeout=5000");
   migrate(db);
   conn = db;
