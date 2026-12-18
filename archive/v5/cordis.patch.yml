@@ -1,0 +1,5 @@
+# carliber-memory 插件层: 插入 Host 插件行
+- insert:
+    - id: carliber-memory
+      name: '@local/carliber-memory'
+      config: {}

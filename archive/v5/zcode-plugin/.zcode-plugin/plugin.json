@@ -1,0 +1,15 @@
+{
+  "name": "carliber-memory",
+  "version": "1.1.0",
+  "description": "Agent 认知存储 v5(教训按注入方式分类/会话交接/五类检索/零审批) — ZCode 宿主层, 与 pi/DSH 宿主共用同一份数据 ~/.local/state/carliber-memory/",
+  "author": { "name": "tongxl" },
+  "commands": "commands",
+  "mcpServers": {
+    "carliber": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/Users/tongxl/personal-project/carliber-memory/zcode-plugin/mcp-server.mjs"],
+      "cwd": "${ZCODE_PROJECT_DIR}"
+    }
+  }
+}

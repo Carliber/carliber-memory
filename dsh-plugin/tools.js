@@ -1,142 +1,238 @@
 /**
- * tools.js — 7 个工具的 DSH 注册(pi registerTool 移植)
- * DSH 工具契约: parameters=受控 JSON Schema 子集; output.schema 校验返回值; render 产出模型可见 text
+ * dsh-plugin/tools.js — 7 工具 DSH 注册(v6; 参数=JSON Schema 子集, 逻辑全在 core)
  */
-import * as DB from "../extension/db.ts";
-import * as TL from "../extension/task.ts";
-import { bind, getSt, settleTaskFacts } from "./state.js";
+import { resolveScope, projectAction } from "../extension/core/scope.ts";
+import { searchAll } from "../extension/core/recall.ts";
+import { archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "../extension/core/facts.ts";
+import { insertLesson, getLesson, rejectLesson, searchLessons } from "../extension/core/lessons.ts";
+import { executeTaskAction } from "../extension/core/tasks.ts";
+import { addContextNote, listContextNotes, removeContextNote, clearContextNotes } from "../extension/core/context.ts";
+import { getSt } from "./state.js";
 
 const OUT_TEXT = {
   schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
   render: (_args, value) => [{ type: "text", text: String(value?.text ?? "") }],
 };
+const ID = { anyOf: [{ type: "integer" }, { type: "array", items: { type: "integer" } }], description: "任务 ID(T 后的数字); cancel 可传数组" };
 
 export function registerTools(ctx) {
-  // ---- task 台账(M7: 单一进行中 + 排队分诊 + 显式接手) ----
   ctx.tools.register({
     name: "task",
-    description:
-      "项目任务台账(跨会话持久; 任务属于项目, 不随会话绑定)。每项目进行中最多 1 个, 其余排队。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when) 新建并分诊, when 必填: now=立刻做(成为进行中并由本会话接手, 原进行中任务带进度回排队) | later=排队; 分诊口径: 用户要求插队/紧急/先做这个→now, 其余→later, 拿不准→later 并说明 | continue(id) 本会话接手(进行中任务直接接手; 排队任务仅在项目无进行中时接手并启动) — 未接手不能划步 | step(id,stepDone) 划掉第 n 步 | update(id,title,goal) | done(id) 完成归档(须进行中且步骤全划完) | cancel(id 或 id 数组) 作废未归档任务(留档, 可批量清陈账) | list",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist。action: add(title,goal,steps,when,project?,priority?) | continue(id) | step(id,stepDone) | update(id,title,goal) | move(id,to) | done(id,learned?,outcome?) | cancel(id 或数组) | list(project?)",
     parameters: {
-      type: "object",
-      additionalProperties: false,
-      required: ["action"],
+      type: "object", additionalProperties: false, required: ["action"],
       properties: {
-        action: { type: "string", enum: ["add", "continue", "step", "update", "done", "cancel", "list"], description: "动作" },
-        title: { type: "string", description: "add/update: 任务标题" },
-        goal: { type: "string", description: "add/update: 目标/完成标准" },
-        steps: { type: "array", items: { type: "string" }, description: "add: 步骤清单,一次性拆到原子(不可再拆的小步)" },
-        when: { type: "string", enum: ["now", "later"], description: "add 必填: now=立刻做(成为进行中, 原进行中带进度回排队) | later=排队" },
-        id: { anyOf: [{ type: "integer" }, { type: "array", items: { type: "integer" } }], description: "任务 ID(T 后的数字); cancel 可传数组批量作废, 其余动作仅单个" },
-        stepDone: { type: "integer", description: "step: 划掉第 N 步" },
+        action: { type: "string", enum: ["add", "continue", "step", "update", "move", "done", "cancel", "list"] },
+        title: { type: "string" }, goal: { type: "string" },
+        steps: { type: "array", items: { type: "string" } },
+        when: { type: "string", enum: ["now", "later"] },
+        project: { type: "string" }, to: { type: "string" }, id: ID,
+        stepDone: { type: "integer" }, priority: { type: "integer" },
+        learned: { type: "string" }, outcome: { type: "string" },
       },
     },
     output: OUT_TEXT,
     async execute(args, exec) {
-      const st = bind(exec.agent);
-      const text = TL.executeTaskAction(args, () => {}, (t) => settleTaskFacts(st, t));
-      return { text };
+      const st = getSt(exec?.agent);
+      const key = st?.key ?? "ephemeral";
+      const cwd = st?.cwd ?? process.cwd();
+      return { text: executeTaskAction(args, { key, cwd }) };
     },
   });
 
-  // ---- retain / recall / forget / resolve / diary / memorize-lesson ----
   ctx.tools.register({
-    name: "retain",
-    description: "把事实/偏好/决策写入记忆库(免审, 直接生效)。content 一句话; tags 可选(preference|env|entity|decision); scope 默认当前项目, 填 'global' 为全局; valid_until 可选(ISO 时间, 到期自动退出装载)。重复/包含关系的内容自动去重(recall++)不新建。",
+    name: "project",
+    description: "项目台账。用户告知项目名/中文名/描述/别名时立即 update。action: get(name?) | list | update(name, names?, description?, kind?, repo?, paths?) | add(...) | rm(name); names=逗号分隔的所有名称(全量替换, 等权)",
     parameters: {
-      type: "object", additionalProperties: false, required: ["content"],
+      type: "object", additionalProperties: false, required: ["action"],
       properties: {
-        content: { type: "string", description: "事实一句话" },
-        tags: { type: "string", description: "标签, 逗号分隔" },
-        scope: { type: "string", description: "默认当前项目 slug; 'global' 为全局" },
-        valid_until: { type: "string", description: "时效到期时间, ISO 8601" },
+        action: { type: "string", enum: ["get", "list", "update", "add", "rm"] },
+        name: { type: "string" }, names: { type: "string" }, description: { type: "string" },
+        kind: { type: "string", enum: ["work", "personal", "infra", "misc"] },
+        paths: { type: "string" }, repo: { type: "string" },
       },
     },
     output: OUT_TEXT,
     async execute(args, exec) {
-      const st = bind(exec.agent);
-      const scope = args.scope?.trim() || st?.slug;
-      if (!scope) return { text: "Error: 会话未初始化, 无 scope" };
-      const r = DB.retainFact(args.content, args.tags ?? null, scope, args.valid_until ?? null);
-      return { text: r.status === "created" ? `已记住 [${r.id}] (${scope})` : `已有相近事实 [${r.id}], 已强化(recall++), 未新建` };
+      const st = getSt(exec?.agent);
+      const cwd = st?.cwd ?? process.cwd();
+      return { text: projectAction(args, { cwd, scope: st?.scope }) };
+    },
+  });
+
+  ctx.tools.register({
+    name: "retain",
+    description: "把一条以后会用得到的事实/偏好/决策写入记忆库(免审, 直接生效)。重复或包含关系自动去重不新建。content 一句话; tags 可选; scope 默认当前项目, 'global' 为全局。",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["content"],
+      properties: {
+        content: { type: "string" }, tags: { type: "string" },
+        scope: { type: "string" }, valid_until: { type: "string" },
+      },
+    },
+    output: OUT_TEXT,
+    async execute(args, exec) {
+      const st = getSt(exec?.agent);
+      const scope = String(args.scope ?? "").trim() || st?.scope || "none";
+      const r = retainFact(String(args.content ?? ""), args.tags ?? null, scope, args.valid_until ?? null);
+      return { text: r.status === "created" ? `已记住 ${r.id} (${scope})` : `已有相近记忆 ${r.id}, 已强化, 未新建` };
     },
   });
 
   ctx.tools.register({
     name: "recall",
-    description: "按关键词查记忆库事实(子串匹配, 当前项目+全局, 含已归档)。",
-    parameters: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", description: "关键词" } } },
+    description: "找东西的唯一入口, 五类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。",
+    parameters: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", description: "关键词; 多个词空格分开" } } },
     output: OUT_TEXT,
     async execute(args, exec) {
-      const st = bind(exec.agent);
-      const list = DB.searchFacts(args.query).filter((f) => f.scope === "global" || f.scope === st?.slug);
-      const text = list.length
-        ? list.map((f) => `[${f.id}] ${f.scope === "global" ? "(全局) " : ""}${f.content}${f.status !== "active" ? ` {${f.status}}` : ""}`).join("\n")
-        : `无匹配事实(${args.query})`;
-      return { text };
+      const st = getSt(exec?.agent);
+      return { text: searchAll(String(args.query ?? ""), { scope: st?.scope ?? "none" }) };
     },
   });
 
   ctx.tools.register({
     name: "forget",
-    description: "归档一条事实(退出装载, 不物理删除, 可查)。",
-    parameters: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string", description: "事实 id, 如 f:20261121..." } } },
+    description: "撤下一条记忆或教训(归档不物理删除)。传 id(f:… 事实)、content 关键词(模糊匹配事实内容)或 title 关键词(匹配教训标题)。",
+    parameters: {
+      type: "object", additionalProperties: false,
+      properties: { id: { type: "string" }, content: { type: "string" }, title: { type: "string" } },
+    },
     output: OUT_TEXT,
-    async execute(args) {
-      const ok = DB.archiveFact(args.id);
-      return { text: ok ? `已归档 ${args.id}` : `Error: 无 active 事实 ${args.id}` };
+    async execute(args, exec) {
+      const st = getSt(exec?.agent);
+      const scope = st?.scope ?? "none";
+      if (args.id) return { text: archiveFact(String(args.id)) ? `已归档记忆 ${args.id}` : `Error: 无 active 事实 ${args.id}` };
+      if (args.content) {
+        const hits = searchFacts(String(args.content)).filter((f) => f.status === "active" && (f.scope === "global" || f.scope === scope));
+        if (!hits.length) return { text: `Error: 无匹配的生效事实「${args.content}」` };
+        if (hits.length > 1) return { text: `命中 ${hits.length} 条, 给精确关键词或直接传 id:\n${hits.map((f) => `- [${f.id}] ${f.content}`).join("\n")}` };
+        archiveFact(hits[0].id);
+        return { text: `已归档记忆 ${hits[0].id} ${hits[0].content}` };
+      }
+      if (args.title) {
+        const l = searchLessons(String(args.title)).find((x) => x.status === "active" && (x.scope === "global" || x.scope === scope));
+        if (!l) return { text: `Error: 无匹配的生效教训「${args.title}」` };
+        rejectLesson(l.id, "用户一句话否决");
+        return { text: `已撤下教训「${l.title}」, 30 天内不再自动加回` };
+      }
+      return { text: "Error: id、content 或 title 必填" };
     },
   });
 
   ctx.tools.register({
     name: "resolve",
-    description: "裁决冲突事实: 两条 facts 矛盾并存(conflict 状态)时, 用本工具选定保留哪条; 被选条→active, 其余同源冲突条→archived。先 /memory resolve 看冲突清单。",
-    parameters: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string", description: "保留的 conflict 事实 id" } } },
+    description: "裁决冲突记忆: 两条事实矛盾并存时选定保留哪条; 被选条生效, 同组对立条归档。",
+    parameters: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string" } } },
     output: OUT_TEXT,
     async execute(args) {
-      const r = DB.resolveConflict(args.id);
-      return { text: "error" in r ? `Error: ${r.error}` : `已裁决: ${args.id} 生效, 共处理 ${r.resolved} 条` };
+      const r = resolveConflict(String(args.id));
+      return { text: "error" in r ? `Error: ${r.error}` : `已裁决, 共处理 ${r.resolved} 条` };
     },
   });
 
   ctx.tools.register({
     name: "diary",
-    description: "非任务类工作收尾时记一行流水(排查/咨询/演示/分析等无台账场景); 装载段会展示近 3 天流水供后续会话恢复上下文。任务类工作用 task 台账自动记, 勿用本工具。",
+    description: "工作日记(一个工作单元一条; 同会话 30min 内同项目标题相似自动合并)。action: add(text,outcome?,minutes?,project?) | update(id,text?,outcome?,minutes?) | merge(id, ids) | list(days?,project?)",
     parameters: {
-      type: "object", additionalProperties: false, required: ["text"],
-      properties: { text: { type: "string", description: "一句话概括做了什么(≤60字)" }, outcome: { type: "string", description: "可选: 结果/结论(≤40字)" } },
+      type: "object", additionalProperties: false, required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["add", "update", "merge", "list"] },
+        text: { type: "string" }, outcome: { type: "string" }, minutes: { type: "integer" },
+        project: { type: "string" }, id: { type: "integer" }, ids: { type: "array", items: { type: "integer" } }, days: { type: "integer" },
+      },
     },
     output: OUT_TEXT,
     async execute(args, exec) {
-      const st = bind(exec.agent);
-      if (!st?.slug) return { text: "Error: 会话未初始化" };
-      DB.writeDiary(null, st.slug, args.text.slice(0, 80), args.outcome?.slice(0, 60) ?? null, "manual");
-      return { text: `已记流水: ${args.text.slice(0, 60)}` };
+      const st = getSt(exec?.agent);
+      const cwd = st?.cwd ?? process.cwd();
+      return { text: diaryAction(args, { key: st?.key ?? "ephemeral", projectId: resolveScope(cwd).projectId }) };
     },
   });
 
   ctx.tools.register({
     name: "memorize-lesson",
-    description: "起草教训入库(lessons-v5)。user_initiated=true(用户当场令写)→免门禁直接 active;默认 false(agent 自纠)→过门禁(正则可编译/非裸泛词/advice≤3 行/查重, 拒则不落库并返回原因)→分流: high 或无 keywords→pending 人审, 其余直接 active。keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径, 避免裸词 write/cp/ssh)。",
+    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入。行为准则类(无命令触发词)自动常驻每轮提醒。keywords=能匹配 bash 命令/文件路径的 2-4 个词(给不出就不填)。",
     parameters: {
       type: "object", additionalProperties: false, required: ["title", "advice"],
       properties: {
-        title: { type: "string", description: "教训标题(一句话, 如 'sed -i 脚本改文件')" },
-        advice: { type: "string", description: "可执行指令, ≤3 行" },
-        severity: { type: "string", enum: ["low", "medium", "high"], description: "low|medium|high(agent 起草上限 high)" },
-        keywords: { type: "array", items: { type: "string" }, description: "触发关键词数组, 如 ['svn delete','生产库']" },
-        user_initiated: { type: "boolean", description: "用户当场明示令写教训时 true,直接 active" },
+        title: { type: "string" }, advice: { type: "string" },
+        severity: { type: "string", enum: ["low", "medium", "high"] },
+        keywords: { type: "array", items: { type: "string" } },
+        resident: { type: "boolean" },
       },
     },
     output: OUT_TEXT,
     async execute(args, exec) {
-      const st = bind(exec.agent);
-      if (!st?.slug) return { text: "Error: 会话未初始化" };
-      const r = DB.insertLessonDraft(args.title.slice(0, 80), args.advice, args.severity ?? "medium", st.slug, DB.buildDetectorJson(args.keywords), args.user_initiated ? "user" : "advisor");
-      if (!r.ok) return { text: `起草被门禁拒绝(未落库): ${r.reason}\n请修正后重试(精确化 keywords / advice ≤3 行 / 检查重复)` };
-      return { text: r.status === "active"
-        ? `已写入教训 ${r.id}(active, 直接生效): ${args.title}`
-        : `已起草教训 ${r.id}(pending 待审批): ${args.title}\n审批: /memory lessons --pending 查看, /memory approve ${r.id}` };
+      const st = getSt(exec?.agent);
+      if (!st) return { text: "Error: 会话未初始化" };
+      const origin = args.resident || st.ss?.correctionThisRun ? "correction" : "agent";
+      const r = insertLesson({
+        title: String(args.title), advice: String(args.advice), severity: String(args.severity ?? "medium"),
+        keywords: args.keywords, resident: args.resident === true, scope: st.scope, origin,
+      });
+      if (!r.ok) {
+        const dup = r.dupOf ? getLesson(r.dupOf) : undefined;
+        return { text: `未写入: ${r.reason}${dup ? `(已有「${dup.title}」)` : ""}` };
+      }
+      if (st.ss) st.ss.lastDraftAt = Date.now();
+      return { text: `已记下并生效: ${args.title}` };
+    },
+  });
+
+  ctx.tools.register({
+    name: "context_note",
+    description: "保存/管理当前会话「重要内容」原文, 独立外存, 上下文压缩后自动注入回模型, 不依赖摘要; 压缩后必须保留的细节都该存: 精确路径:行号、用户原话/硬约束、关键决策及理由、未完成下一步、验证基线数字、环境坐标; 随做随存, 不要等压缩前才存; action: add(text) | list | remove(id) | clear",
+    parameters: {
+      type: "object", additionalProperties: false, required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["add", "list", "remove", "clear"] },
+        text: { type: "string" },
+        id: { type: "string" },
+      },
+    },
+    output: OUT_TEXT,
+    async execute(args, exec) {
+      const st = getSt(exec?.agent);
+      const key = st?.key ?? "ephemeral";
+      const cwd = st?.cwd ?? process.cwd();
+      const scope = st?.scope ?? "none";
+      try {
+        if (args.action === "add") {
+          const r = addContextNote({ text: String(args.text ?? ""), sessionKey: key, cwd, scope });
+          if (!r.ok) return { text: `Error: ${r.error}` };
+          const n = listContextNotes(key).length;
+          return { text: r.deduped ? `相同内容已存在, 未新建 (${r.note.id}), 本会话共 ${n} 条` : `已保存重要内容 (${r.note.id}), 本会话共 ${n} 条; 压缩完成后会自动注入回上下文` };
+        }
+        if (args.action === "list") {
+          const notes = listContextNotes(key);
+          return { text: notes.length ? notes.map((n, i) => `${i + 1}. (${n.id}) ${n.text}`).join("\n") : "本会话暂无已保存的重要内容。" };
+        }
+        if (args.action === "remove") {
+          const id = String(args.id ?? "").trim();
+          if (!id) return { text: "Error: 需要 id" };
+          return { text: removeContextNote(id, key) ? `已删除 ${id}` : `未找到 ${id}` };
+        }
+        return { text: `已清空本会话重要内容 (${clearContextNotes(key)} 条)` };
+      } catch (err) {
+        return { text: `Error: ${err?.message ?? err}` };
+      }
+    },
+  });
+
+  ctx.tools.register({
+    name: "context_compact",
+    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由当前宿主原生摘要完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 建议参考线 200k/350k/500k tokens 自行判断",
+    parameters: {
+      type: "object", additionalProperties: false,
+      properties: { instructions: { type: "string" } },
+    },
+    output: OUT_TEXT,
+    async execute(_args, exec) {
+      const st = getSt(exec?.agent);
+      if (!st) return { text: "Error: 会话未初始化" };
+      if (st.ss?.compacting) return { text: "压缩正在进行中, 无需重复调用。" };
+      st.pendingCompact = true;
+      return { text: "已安排轮间压缩: 本轮结束后自动执行, 不打断当前工作; 压缩完成后你保存的重要内容会自动注入回上下文。" };
     },
   });
 }

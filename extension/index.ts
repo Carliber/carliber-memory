@@ -1,516 +1,658 @@
 /**
- * carliber-memory — Agent 认知存储(教训/事实/日记/任务台账), 设计见项目 DESIGN.md
- *
- * 结构: db.ts(三库封装) / advisor.ts(审查·沉淀·梳理拨号) / detector.ts(规则段匹配+状态机)
- *       / task.ts(任务台账) / commands.ts(/memory /lesson 命令族) / index.ts(事件编排+工具注册)
- *
- * 读管线: 装载段(开场 system section: facts+diary+教训索引) + 规则段(detector 匹配→
- *   critical 硬闸 L6 / 其余软注入 L2/L3) + 语义段(advisor 每轮拨号→L2/L3/L4/L5)
- * 写管线: retain/diary/memorize-lesson 工具 + 任务归档沉淀拨号 + /memory consolidate 周期梳理
+ * carliber-memory v6 — pi 宿主层入口(只做五件事: 事件接线 · 段投递 · 工具注册(9) · 命令注册(5) · 会话键+cwd)
+ * 所有判定/门禁/配额/编译/交接在 core/ 共享内核; 本文件仅存少量投递层阈值(DRAFT_GUARD_MS/HANDOFF_IDLE_MS)与送达成功记账。
+ * 设计 docs/DESIGN-v6.md
  */
 import { basename } from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import {
-  factsForLoad, factsForLoadBudgeted,
-  searchFacts, retainFact, archiveFact, settleFact,
-  resolveConflict, diaryRecent, updateDiaryOutcome, stats, writeDiary, writeDiaryEntry, updateDiary, mergeDiary, localTimeOf,
-  getLesson,
-  insertLessonDraft, buildDetectorJson, logReminder,
-} from "./db.ts";
-import {
-  type SessionState, type DueItem, newSessionState, buildOpenSection as buildOpenSectionShared, drainTurn, buildSegment, agentEndSegment, hardGateCheck, qualifiesForAdvisor, MAX_L2, MAX_L3,
-} from "./inject.ts";
-import { callAdvisor, applyAdvisorResult, dropDuplicateHits, sanitizeNotes, callSettleTask, verifyHalt, maybeAutoConsolidate, type AdvisorNote } from "./advisor.ts";
-import { resetDetector, setLastPrompt, noteToolStart, turnHits, hitTriggers } from "./detector.ts";
-import { registerMemoryCommands } from "./commands.ts";
-import * as TL from "./task.ts";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-const CUSTOM_TYPE = "carliber-memory";
-// 教训注入节流/配额/常驻 FIFO 全部在 inject.ts/store.ts(三宿主共享), 本文件零判别逻辑
+import { resolveScope, projectAction } from "./core/scope.ts";
+import { logAction } from "./core/actions.ts";
+import {
+  newSessionState, observeUserMessage, observeToolStart, observeToolEnd,
+  drainTurn, collectEnd, enqueueDue, hardGateCheck, riskSignalOf, riskMessage,
+  type SessionState, type DueItem,
+} from "./core/observe.ts";
+import { buildSegment, hardGateReason } from "./core/compile.ts";
+import { buildOpenSection, applyShown, type OpenSectionResult } from "./core/snapshot.ts";
+import { judgeSemantic } from "./core/judge.ts";
+import { buildPrefetch } from "./core/prefetch.ts";
+import {
+  insertLesson, recordFailure, recordHit, rejectLesson, getLesson,
+  lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
+} from "./core/lessons.ts";
+import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
+import { executeTaskAction, widgetLines, taskCountsText } from "./core/tasks.ts";
+import { searchAll } from "./core/recall.ts";
+import { ensureSession, recordMaterial, settleSession, backfillStale } from "./core/handoff.ts";
+import { registerMemoryCommands } from "./core/texts.ts";
+import {
+  addContextNote, listContextNotes, removeContextNote, clearContextNotes, renderContextSection,
+} from "./core/context.ts";
 
-interface Ctx {
-  cwd: string;
-  hasUI: boolean;
-  ui: {
+const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
+const HANDOFF_IDLE_MS = 10 * 60 * 1000;
+
+let pendingCompact = false;
+let compactInstructions: string | undefined;
+
+function sessionKeyFromFile(file: string | null): string | null {
+  if (!file) return null;
+  const b = basename(file);
+  return b.endsWith(".jsonl") ? b.slice(0, -6) : b;
+}
+
+/** pi 会用 section name 自动包 <carliber-memory> 标签; 去掉 compile 自带的外层标签避免嵌套 */
+function stripOuterTag(text: string): string {
+  return text.replace(/^<carliber-memory 项目记忆[^\n]*>\n?/, "").replace(/\n?<\/carliber-memory>\s*$/, "");
+}
+
+interface ThemeLike { fg: (color: string, text: string) => string }
+interface FooterDataLike {
+  getGitBranch?: () => string | null;
+  getExtensionStatuses?: () => ReadonlyMap<string, string>;
+  getAvailableProviderCount?: () => number;
+  onBranchChange?: (cb: () => void) => () => void;
+}
+interface FooterComp { render: (width: number) => string[]; invalidate?: () => void; dispose?: () => void }
+
+interface PiCtx {
+  cwd: string; hasUI?: boolean;
+  ui?: {
     notify: (msg: string, level?: string) => void;
-    setWidget: (name: string, lines: string[] | undefined) => void;
+    setWidget?: (name: string, lines: string[] | undefined) => void;
+    setStatus?: (key: string, text: string | undefined) => void;
+    setFooter?: (factory: ((tui: { requestRender: () => void }, theme: ThemeLike, fd: FooterDataLike) => FooterComp) | undefined) => void;
   };
-  sessionManager: {
-    getSessionFile: () => string | null;
-    getBranch: () => { type: string; customType?: string; details?: unknown }[];
+  sessionManager?: {
+    getSessionFile?: () => string | null;
+    getBranch?: () => unknown[];
+    getCwd?: () => string;
+    getSessionName?: () => string | undefined;
   };
+  getContextUsage?: () => { tokens?: number | null; contextWindow?: number | null; percent?: number | null } | undefined;
+  model?: { contextWindow?: number; id?: string; provider?: string; reasoning?: boolean };
+  thinkingLevel?: string;
 }
-
-// ---------- 会话状态 ----------
-let sessionSlug = "";
-const injState: SessionState = newSessionState();   // 注入配额/延迟段/run 段数(共享层状态)
-
-// ---------- M3 写管线状态 ----------
-let turnActions: string[] = [];      // 本轮行为序列(脱敏元数据)
-let advisorEnabled = true;           // 连续 3 次失败停用(本会话)
-let advisorFailStreak = 0;
-let advisorInFlight = false;          // 单飞+攒轮重拨
-const advisorNoted = new Set<string>(); // 会话内已注入 note 去重(lessonId 或 text 锞)
-let pendingAdvisorNotes: AdvisorNote[] = []; // 压缩窗口挂起队列(M1 让步策略)
-const injected = new Set<string>();          // 本会话已注入教训 id(advisor note 去重用; 配额在 injState)
-let pendingActions: string[] = [];          // 拨号在途时攒轮(回来后重拨, 消审查真空)
-let pendingHits: string[] = [];             // 同上: 各轮 detector 命中一并攒(重拨时不丢)
-
-let piRef: ExtensionAPI | null = null;
-let uiNotify: ((msg: string, level?: string) => void) | null = null;
-const hasUI = () => !!uiNotify;
-const notifyUI = (msg: string) => { if (uiNotify) uiNotify(msg, "info"); };
-let compacting = false;
-const isCompacting = () => compacting;
-
-/** advisor 拨号全流程: 拨号→halt 复核→落库(counters/drafts)→notes 仲裁注入(nextTurn) */
-async function dispatchAdvisor(actions: string[], hits: string[]): Promise<void> {
-  advisorInFlight = true;
-  try {
-    const taskCtx = TL.sessionTaskContext();
-    const result = await callAdvisor({ projectSlug: sessionSlug, turnActions: actions, detectorHits: hits, sessionTaskLines: taskCtx.lines, queuedCount: taskCtx.queued });
-    advisorFailStreak = 0;
-    const applied = applyAdvisorResult(result, sessionSlug);
-    const checked: AdvisorNote[] = [];
-    for (const n of sanitizeNotes(result.notes)) {
-      if (n.kind === "halt" && !(await verifyHalt(n.text, actions))) continue; // 复核否定→丢弃
-      checked.push(n);
-    }
-    // 规则段已提醒过的教训(本轮 detector 命中 / 本会话已注入)不再由 advisor 重复 lesson-hit(两路去重集合原互不相通)
-    const notes = dropDuplicateHits(checked, new Set([...hits, ...injected]))
-      .filter((n) => {
-        const key = n.lessonId ?? n.text.slice(0, 20);
-        if (advisorNoted.has(key)) return false;
-        advisorNoted.add(key);
-        return true;
-      });
-    if (notes.length) injectAdvisorNotes(notes);
-    if (applied.draftIds.length && hasUI())
-      notifyUI(`advisor 起草 ${applied.draftIds.length} 条教训(待审批): ${applied.draftIds.join(", ")} — /memory lessons --pending 查看`);
-    if (applied.rejected.length && hasUI())
-      notifyUI(`advisor ${applied.rejected.length} 条起草被门禁拒(未落库): ${applied.rejected.map((s) => `${s.title}←${s.reason}`).join("; ")}`);
-  } catch {
-    advisorFailStreak++;
-    if (advisorFailStreak >= 3) {
-      advisorEnabled = false;
-      notifyUI("advisor 连续 3 次失败, 本会话停用教训拨号");
-    }
-  } finally {
-    advisorInFlight = false;
-    // 攒轮重拨: 在途期间又积累了新行为序列 → 合并再拨一次(仍单飞)
-    if (pendingActions.length && advisorEnabled && !isCompacting()) {
-      const merged = pendingActions;
-      pendingActions = [];
-      const mergedHits = pendingHits;
-      pendingHits = [];
-      dispatchAdvisor(merged, mergedHits).catch(() => { /* 失败计数在内部处理 */ });
-    }
-    // 挂起队列重放(压缩完成后到达此处的场景)
-    if (pendingAdvisorNotes.length && !isCompacting()) {
-      const queued = pendingAdvisorNotes;
-      pendingAdvisorNotes = [];
-      injectAdvisorNotes(queued);
-    }
-  }
-}
-
-/** notes 注入分流(§2.5): lesson-hit→L2 nextTurn / drift→L3 nextTurn / correct→L4 steer / halt→L5 steer+triggerTurn
- *  L4/L5 用 sendUserMessage steer(M1 探针验证的机制); 预算 L2≤3/L3≤2/L4+L5≤2 */
-function injectAdvisorNotes(notes: AdvisorNote[]): void {
-  const halt = notes.filter((n) => n.kind === "halt").slice(0, 2);
-  const correct = notes.filter((n) => n.kind === "correct").slice(0, 2);
-  const drift = notes.filter((n) => n.kind === "drift").slice(0, MAX_L3);
-  const hits2 = notes.filter((n) => n.kind === "lesson-hit").slice(0, MAX_L2);
-  // L4/L5: steer 插话(空闲时 halt 触发新回合; 流式中排队到本轮工具完)
-  const urgent = [...halt, ...correct];
-  if (urgent.length) {
-    const parts = urgent.map((n) => (n.lessonId ? `[教训 ${n.lessonId}] ${n.text}` : `[审查] ${n.text}`));
-    const head = halt.length
-      ? `[审查打断 — advisor 注入, 非用户输入] ⚠⚠ 止步: 检测到不可逆/复利性错误正在发生, 立即停止当前动作, 先向用户报告再继续:`
-      : `[审查打断 — advisor 注入, 非用户输入] ⚠ 审查发现错误正在发生, 建议立即改向:`;
-    try {
-      piRef?.sendUserMessage(`${head}\n\n${parts.join("\n\n")}`, { deliverAs: "steer", triggerTurn: halt.length > 0 });
-      for (const n of urgent) logReminder({ session: TL.sessionKey, project: sessionSlug, level: n.kind === "halt" ? "L5" : "L4", source: "advisor", kind: n.kind, lessonId: n.lessonId ?? null, text: n.text });
-    } catch {
-      // 压缩窗口注入被拒(M1 实证): 挂起, 压缩完成事件后重放
-      pendingAdvisorNotes.push(...urgent);
-    }
-  }
-  // L2/L3: nextTurn
-  const picked = [...drift, ...hits2];
-  if (!picked.length) return;
-  const parts = picked.map((n) => n.lessonId ? `[教训 ${n.lessonId}] ${n.text}` : `[漂移] ${n.text}`);
-  const header = drift.length
-    ? `[苗头警示 — advisor 注入, 非用户输入] ⚠ 审查发现以下行为模式偏移:`
-    : `[教训提示 — advisor 注入, 非用户输入] 审查发现以下教训与当前行为相关:`;
-  try {
-    piRef?.sendMessage({ customType: CUSTOM_TYPE, content: `${header}\n\n${parts.join("\n\n")}`, display: true, details: { advisorNotes: picked.map((n) => n.lessonId ?? n.text) } });
-    for (const n of picked) logReminder({ session: TL.sessionKey, project: sessionSlug, level: n.kind === "drift" ? "L3" : "L2", source: "advisor", kind: n.kind, lessonId: n.lessonId ?? null, text: n.text });
-  } catch {
-    // 压缩窗口注入被拒(M1 实证): 挂起, 压缩完成事件后重放
-    pendingAdvisorNotes.push(...picked);
-  }
-}
-
-// ---------- 装载段(开场 system section): 调共享层 inject.buildOpenSection(facts+diary+教训四通道) ----------
-
-interface SectionEvent { systemPromptOptions: { sections: Record<string, string> } }
-
-function buildOpenSection(): string | null {
-  return buildOpenSectionShared(sessionSlug, injState, {
-    facts: () => factsForLoadBudgeted(sessionSlug),
-    diary: () => diaryRecent(3, TL.projectId),
-    fmtTime: localTimeOf,
-    projectName: TL.projectId == null ? (id: number) => TL.projectName(id) : null,
-  });
-}
-
-// ---------- 扩展主体 ----------
 
 export default function (pi: ExtensionAPI) {
-  piRef = pi;
+  let state: SessionState | null = null;
+  let lastHandoffAt = 0;
+  let sessionStartMs = Date.now();
+  let currentModel: string | undefined;
+  const writerModel = (): string | undefined => currentModel;
 
-  pi.on("session_start", async (_event, ctx) => {
-    const c = ctx as unknown as Ctx;
-    uiNotify = c.hasUI ? (msg: string, level?: string) => c.ui.notify(msg, level ?? "info") : null;
-    sessionSlug = basename(c.cwd); // 仅作 facts/lessons 的 scope(本轮不切); 任务/日记不再依赖它
-    injected.clear();
-    resetDetector();
-    advisorNoted.clear();
-    pendingAdvisorNotes = [];
-    pendingActions = [];
-    pendingHits = [];
-    Object.assign(injState, newSessionState());
-    advisorEnabled = true;
-    advisorFailStreak = 0;
-    advisorInFlight = false;
-    compacting = false;
-    // 去重集合从 branch 重建(custom 消息 details.lessonIds)
+  const emitSeg = (st: SessionState, seg: { text: string; lessonIds: string[] }, items: DueItem[]): void => {
     try {
-      for (const e of c.sessionManager.getBranch()) {
-        if (e.type === "custom_message" && e.customType === CUSTOM_TYPE) {
-          const ids = (e.details as { lessonIds?: string[] } | undefined)?.lessonIds;
-          if (Array.isArray(ids)) ids.forEach((id) => { injected.add(id); injState.injectedCount[id] = (injState.injectedCount[id] ?? 0) + 1; });
-        }
+      pi.sendMessage({ customType: "carliber-memory", content: seg.text, display: true, details: { lessonIds: seg.lessonIds } });
+      // 送达成功才扣配额+记账: 失败不耗配额, 教训不会沉默死亡
+      for (const d of items) {
+        st.injectedCount[d.lesson.id] = (st.injectedCount[d.lesson.id] ?? 0) + 1;
+        st.runInjected.push(d.lesson.id);
       }
-    } catch {
-      injected.clear(); // 重建失败 = 宁重注不漏注
-      injState.injectedCount = {};
+    } catch (e) {
+      // 投递失败可观测(记流水不阻断; 库层故障时连观测也写不进, 属无观测通道的故障面)
+      try { logAction(st.scope, "inject_fail", `教训投递失败 ${items.length} 条: ${String(e).slice(0, 80)}`); } catch { /* 库层故障 */ }
     }
-    // task 台账开账(M5 并入)
-    const ledgerInfo = TL.initTaskLedger(c.cwd, () => c.sessionManager.getSessionFile());
-    if (ledgerInfo && ledgerInfo.settled > 0) {
-      notifyUI(`carliber-memory: 补记 ${ledgerInfo.settled} 个异常结束会话`);
-    }
-    if (ledgerInfo && ledgerInfo.normalized > 0) {
-      notifyUI(`carliber-memory: 台账归位 ${ledgerInfo.normalized} 条进行中任务转排队(每项目进行中仅 1 条)`);
-    }
-    if (ledgerInfo && ledgerInfo.demoted.length > 0) {
-      notifyUI(`carliber-memory: 陈旧进行中自动降级排队: ${ledgerInfo.demoted.map((t) => `T${t.id}(停滞 ${t.days} 天)`).join(" · ")} — 已解锁排队接手, 请拍板 continue/cancel`);
-    }
-    if (ledgerInfo && c.hasUI) TL.refreshWidget(c.ui.setWidget);
-  });
-
-  // 压缩后注入可能被摘要吞掉: 清空去重允许重注; 压缩窗口结束: 重放挂起的 advisor notes
-  pi.on("session_before_compact", async () => { compacting = true; });
-  pi.on("session_compact", async () => {
-    injected.clear();
-    injState.injectedCount = {}; // 压缩后允许重注(配额重算)
-    compacting = false;
-    if (pendingAdvisorNotes.length) {
-      const queued = pendingAdvisorNotes;
-      pendingAdvisorNotes = [];
-      injectAdvisorNotes(queued);
-    }
-  });
-  pi.on("session_compact_failed", async () => { compacting = false; });
-
-  // 本 run 用户开场 prompt(analysis-then-edit 联合检测) + 开场装载段 + task 台账段
-  pi.on("before_agent_start", async (event) => {
-    const e = event as { messageType?: string; prompt?: string };
-    injState.runSegments = 0; // 新 run: 即时段预算重置(注入文本不当作用户 prompt 的排除在 detector.isAnalysisPrompt)
-    if (e.messageType === "user") setLastPrompt(e.prompt ?? "");
-    const section = buildOpenSection(sessionSlug, injState);
-    if (section) (event as unknown as SectionEvent).systemPromptOptions.sections["carliber-memory"] = section;
-    const tl = TL.taskLedgerSection();
-    if (tl) (event as unknown as SectionEvent).systemPromptOptions.sections["task-ledger"] = tl;
-  });
-
-  // 行为采集(turnActions, advisor 输入) + detector 状态机+规则段匹配(detector.ts)
-  pi.on("tool_execution_start", async (event) => {
-    const e = event as { toolName: string; args?: unknown };
-    const args = e.args ?? {};
-    const a = args as Record<string, unknown>;
-    if (e.toolName === "read") {
-      turnActions.push(`read ${String(a?.path ?? "").slice(-80)}`);
-    } else if (e.toolName === "edit" || e.toolName === "write") {
-      turnActions.push(`${e.toolName} ${String(a?.path ?? "").slice(-80)}`);
-    } else if (e.toolName === "bash") {
-      const cmd = String(a?.command ?? "").split("\n")[0].slice(0, 120);
-      turnActions.push(`bash: ${cmd}`);
-    } else if (e.toolName === "task") {
-      turnActions.push(`task ${String(a?.action ?? "")} ${String(a?.title ?? a?.id ?? "").slice(0, 50)}`);
-    } else if (e.toolName === "retain") {
-      turnActions.push(`retain ${String(a?.content ?? "").slice(0, 60)}`);
-    }
-    noteToolStart(e.toolName, args);
-  });
-
-  // 硬闸(L6): critical 且有 detector 命中 → block(共享层判定)
-  pi.on("tool_call", async (event) => {
-    const e = event as { toolName: string; input?: unknown };
-    const l = hardGateCheck(sessionSlug, e.toolName, e.input);
-    if (!l) return undefined;
-    logReminder({ session: TL.sessionKey, project: sessionSlug, level: "L6", source: "rule", kind: "block", lessonId: l.id, trigger: e.toolName });
-    return { block: true, reason: `[教训硬闸 ${l.id}] ${l.title}\n${l.advice ?? ""}` };
-  });
-
-  // bash 非零退出补记(仅状态码, 不携输出): 给 advisor 的关键事故信号
-  pi.on("tool_execution_end", async (event) => {
-    const e = event as { toolName: string; result?: { exitCode?: number; cancelled?: boolean } };
-    if (e.toolName === "bash" && typeof e.result?.exitCode === "number" && e.result.exitCode !== 0 && !e.result?.cancelled) {
-      turnActions.push(`bash! exit=${e.result.exitCode}`);
-    }
-  });
-
-  // 写管线(教训侧): turn_end 先于软注入注册 — 取走本轮行为序列+detector 命中副本, 异步拨号
-  // (纯问答轮跳过: 无 write/edit/bash/task/retain; 结果回来 nextTurn 注入, 详见 dispatchAdvisor)
-  pi.on("turn_end", async () => {
-    const actions = turnActions.splice(0);
-    const hits = [...turnHits]; // 副本, 软注入 handler 自行消费
-    if (!qualifiesForAdvisor(actions) || !advisorEnabled) return;
-    if (advisorInFlight) { pendingActions.push(...actions); pendingHits.push(...hits); return; } // 在途: 攒轮+攒命中, 拨完自动重拨
-    dispatchAdvisor(actions, hits).catch(() => { /* 失败计数在内部处理 */ });
-  });
-
-  /** 发段: 共享层 buildSegment 拼文本+记账, 本地只做 sendMessage/日志/通知 */
-  const emit = (seg: { text: string; lessonIds: string[] }, items: DueItem[], tag: "即时" | "回合末") => {
-    pi.sendMessage({ customType: CUSTOM_TYPE, content: seg.text, display: true, details: { lessonIds: seg.lessonIds } });
-    for (const d of items) {
-      injected.add(d.l.id);
-      logReminder({ session: TL.sessionKey, project: sessionSlug, level: d.l.severity !== "low" ? "L3" : "L2", source: "rule", kind: "lesson", lessonId: d.l.id, trigger: `seg=${tag} ${d.why}` });
-    }
-    if (hasUI()) notifyUI(`教训注入(${tag}): ${seg.lessonIds.join(", ")}`);
   };
 
-  // 规则段软注入: 每 run ≤2 段(首段即时, 其余攒到 run 末合并); 配额/选条/延迟全在共享层
-  pi.on("turn_end", async () => {
-    const { now, deferred } = drainTurn(injState, sessionSlug, turnHits, hitTriggers);
-    const seg = buildSegment(now, injState, "即时");
-    if (seg) emit(seg, now, "即时");
-    void deferred;
+  const fmtFooterK = (n: number): string =>
+    n < 1000 ? String(n) : n < 1_000_000 ? `${Math.round(n / 1000)}k` : `${(n / 1_000_000).toFixed(1)}M`;
+
+  const ctxStatusText = (ctx: PiCtx): string => {
+    try {
+      const cu = ctx.getContextUsage?.();
+      const tokens = cu?.tokens ?? null;
+      const win = cu?.contextWindow ?? ctx.model?.contextWindow ?? null;
+      const pct = typeof cu?.percent === "number" ? ` ${cu.percent.toFixed(1)}%` : "";
+      return `ctx ${tokens == null ? "?" : fmtFooterK(tokens)}/${win == null ? "?" : fmtFooterK(win)}${pct}`;
+    } catch { return "ctx ?"; }
+  };
+
+  const refreshStatus = (ctx: PiCtx | undefined): void => {
+    try {
+      if (!ctx?.hasUI || !ctx.ui?.setStatus) return;
+      ctx.ui.setStatus("ctx", ctxStatusText(ctx));
+    } catch { /* 状态失败不阻断 */ }
+  };
+
+  const fitLR = (left: string, right: string, width: number): string => {
+    const w = Math.max(1, width);
+    if (!right) return truncateToWidth(left, w);
+    const rw = visibleWidth(right);
+    const room = w - rw - 2;
+    if (room >= 8) {
+      const l = truncateToWidth(left, room);
+      return l + " ".repeat(Math.max(1, w - visibleWidth(l) - rw)) + right;
+    }
+    return truncateToWidth(left, w);
+  };
+
+  const footerLines = (ctx: PiCtx, theme: ThemeLike, fd: FooterDataLike, width: number): string[] => {
+    const dim = (s: string) => (s ? theme.fg("dim", s) : "");
+    const cwdRaw = String(ctx.sessionManager?.getCwd?.() ?? ctx.cwd ?? "");
+    const home = process.env.HOME || process.env.USERPROFILE || "";
+    let pwd = cwdRaw;
+    if (home && (pwd === home || pwd.startsWith(`${home}/`))) pwd = `~${pwd.slice(home.length)}`;
+    const branch = fd.getGitBranch?.() ?? null;
+    const sname = ctx.sessionManager?.getSessionName?.();
+    const left1 = `${pwd}${branch ? ` (${branch})` : ""}${sname ? ` • ${sname}` : ""}`;
+    const line1 = fitLR(dim(left1), dim(taskCountsText()), width);
+    const statuses = fd.getExtensionStatuses?.();
+    const segs: string[] = [];
+    const ctxTxt = statuses?.get("ctx") ?? "";
+    const usage = statuses?.get("usage") ?? "";
+    const plan = statuses?.get("plan") ?? "";
+    if (ctxTxt) segs.push(dim(ctxTxt));
+    if (usage) segs.push(usage);
+    if (plan) segs.push(plan);
+    const left2 = segs.join(dim(" · "));
+    const modelId = ctx.model?.id ?? "";
+    let modelRight = modelId;
+    if (modelId && ctx.model?.reasoning) {
+      const tl = ctx.thinkingLevel ?? "off";
+      modelRight = `${modelId} • ${tl === "off" ? "off" : tl}`;
+    }
+    if (modelId && (fd.getAvailableProviderCount?.() ?? 1) > 1 && ctx.model?.provider) {
+      modelRight = `(${ctx.model.provider}) ${modelRight}`;
+    }
+    const line2 = fitLR(left2, dim(modelRight), width);
+    return [line1, line2];
+  };
+
+  const setupFooter = (ctx: PiCtx | undefined): void => {
+    try {
+      if (!ctx?.hasUI || !ctx.ui?.setFooter) return;
+      ctx.ui.setFooter((tui, theme, fd) => {
+        let unsub: (() => void) | undefined;
+        try { unsub = fd.onBranchChange?.(() => tui.requestRender()); } catch { /* 忽略 */ }
+        return {
+          dispose: () => { try { unsub?.(); } catch { /* 忽略 */ } },
+          invalidate: () => {},
+          render: (width: number) => { try { return footerLines(ctx, theme, fd, width); } catch { return []; } },
+        };
+      });
+    } catch { /* footer 失败不阻断 */ }
+  };
+
+  const refreshWidget = (ctx: PiCtx | undefined, key: string | undefined): void => {
+    try {
+      if (!ctx?.hasUI || !ctx.ui?.setWidget) return;
+      const lines = widgetLines(key);
+      ctx.ui.setWidget("carliber-task", lines.length ? lines : undefined);
+    } catch { /* widget 失败不阻断 */ }
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    const c = ctx as unknown as PiCtx;
+    const cwd = String(c.cwd ?? process.cwd());
+    let key: string | null = null;
+    try { key = sessionKeyFromFile(c.sessionManager?.getSessionFile?.() ?? null); } catch { key = null; }
+    if (!key) key = `pi-${Date.now()}`;
+    const sc = resolveScope(cwd);
+    state = newSessionState(key, cwd, sc.scope);
+    pendingCompact = false;
+    compactInstructions = undefined;
+    lastHandoffAt = 0;
+    sessionStartMs = Date.now();
+    currentModel = c.model?.id;
+    try { ensureSession(key, cwd); } catch { /* 开账失败不阻断 */ }
+    setupFooter(c);
+    refreshStatus(c);
+    refreshWidget(c, key);
+    void backfillStale(key).catch(() => { /* 下次开账再试 */ });
+    try { if (lessonSweepDue(sc.scope)) lessonSweep(sc.scope); } catch { /* 梳理失败不阻断 */ }
   });
 
-  // run 结束: 合并补注入本 run 攒下的命中(一段)
-  pi.on("agent_end", async () => {
-    const due = agentEndSegment(injState, sessionSlug);
-    if (!due.length) return;
-    const seg = buildSegment(due, injState, "回合末");
-    if (seg) emit(seg, due.slice(0, 5), "回合末");
+  pi.on("session_before_compact", async () => { if (state) state.compacting = true; });
+  // 模型切换跟踪(model_select): agent 写入记录带 writer_model
+  pi.on("model_select", async (event) => {
+    const e = event as { model?: { id?: string } };
+    if (e.model?.id) currentModel = e.model.id;
+  });
+  pi.on("session_compact", async (_event, ctx) => {
+    pendingCompact = false;
+    compactInstructions = undefined;
+    if (!state) return;
+    state.injectedCount = {};
+    state.compacting = false;
+    state.runSegments = 0;
+    refreshStatus(ctx as unknown as PiCtx);
+  });
+  pi.on("session_compact_failed", async (event, ctx) => {
+    if (state) state.compacting = false;
+    pendingCompact = false;
+    compactInstructions = undefined;
+    const e = event as { aborted?: boolean; errorMessage?: string };
+    if (!e.aborted) {
+      try { (ctx as unknown as PiCtx).ui?.notify?.(`carliber-memory: 压缩失败: ${e.errorMessage ?? "未知错误"}`, "error"); } catch { /* 忽略 */ }
+    }
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
-    TL.shutdownSettle(() => (ctx as unknown as Ctx).sessionManager.getSessionFile());
-  });
+  // 轮间压缩: context_compact 只置位, 本轮 run 完全结束后在安全点执行
   pi.on("agent_settled", async (_event, ctx) => {
-    const c = ctx as unknown as Ctx;
-    if (c.hasUI) TL.refreshWidget(c.ui.setWidget);
-  });
-  pi.on("session_tree", async (_event, ctx) => {
-    const c = ctx as unknown as Ctx;
-    if (c.hasUI) TL.onTree((msg, level) => c.ui.notify(msg, level ?? "warn"));
+    if (!state || !pendingCompact || state.compacting) return;
+    pendingCompact = false;
+    state.compacting = true;
+    const instr = compactInstructions;
+    compactInstructions = undefined;
+    ctx.compact({
+      customInstructions: instr,
+      onComplete: () => { if (state) state.compacting = false; },
+      onError: (error) => {
+        if (state) state.compacting = false;
+        try { ctx.ui.notify(`carliber-memory: 压缩失败: ${error.message}`, "error"); } catch { /* 忽略 */ }
+      },
+    });
   });
 
-  // ---- task 工具(M5 接管; M7 重构: 单一进行中 + 排队分诊 + 显式接手) ----
+  // 每 run 开始: 用户消息处理 + 装载段(含衔接/常驻/推送) + 台账段
+  pi.on("before_agent_start", async (event, ctx) => {
+    const e = event as {
+      messageType?: string; prompt?: string;
+      systemPromptOptions?: { sections: Record<string, string> };
+    };
+    const c = ctx as unknown as PiCtx | undefined;
+    if (!state) {
+      // 无 session_start(如 ephemeral): 运行态兜底
+      const cwd = process.cwd();
+      const sc = resolveScope(cwd);
+      state = newSessionState(`pi-${Date.now()}`, cwd, sc.scope);
+    }
+    const st = state;
+    if (e.messageType === "user" && e.prompt != null) {
+      observeUserMessage(st, e.prompt);
+      try { recordMaterial(st.sessionKey, st.cwd, { userMsg: e.prompt }); } catch { /* 素材失败不阻断 */ }
+      // v7 自动预取: 用户消息 → 关键词 → [记忆预取] 段(≤600)
+      try {
+        const pf = buildPrefetch(e.prompt, { scope: st.scope });
+        if (pf && e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-prefetch"] = pf;
+      } catch { /* 预取失败不阻断 */ }
+    }
+    st.runSegments = 0;
+    let res: OpenSectionResult | null = null;
+    try {
+      res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd });
+    } catch { res = null; }
+    if (res) {
+      if (e.systemPromptOptions?.sections) {
+        if (res.text) e.systemPromptOptions.sections["carliber-memory"] = stripOuterTag(res.text);
+        if (res.ledger) e.systemPromptOptions.sections["task-ledger"] = res.ledger;
+      }
+      try { applyShown(st, res); } catch { /* 曝光/已读失败不阻断 */ }
+    }
+    // 会话上下文段: 占用读数 + 已保存重要内容 (独立 section, 不占装载段 4000 预算)
+    try {
+      const cu = c?.getContextUsage?.();
+      const notes = listContextNotes(st.sessionKey);
+      const ctxText = renderContextSection({
+        notes,
+        tokens: cu?.tokens ?? null,
+        contextWindow: cu?.contextWindow ?? c?.model?.contextWindow ?? null,
+      });
+      if (e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-context"] = ctxText;
+    } catch { /* 注入失败不阻断 */ }
+    refreshStatus(c);
+    refreshWidget(c, st.sessionKey);
+  });
+
+  // 硬闸: critical + hit 命中 -> block
+  pi.on("tool_call", async (event) => {
+    const e = event as { toolName: string; input?: unknown };
+    if (!state) return undefined;
+    const l = hardGateCheck(state, e.toolName, e.input ?? {});
+    if (!l) return undefined;
+    recordHit(l.id, `hard-gate ${e.toolName}`);
+    logAction(state.scope, "gate_block", `硬闸拦了 1 次「${l.title}」`);
+    return { block: true, reason: hardGateReason(l) };
+  });
+
+  // 行为采集 + 规则段匹配
+  pi.on("tool_execution_start", async (event) => {
+    const e = event as { toolName: string; args?: unknown };
+    if (!state) return;
+    const st = state;
+    const r = observeToolStart(st, e.toolName, e.args ?? {});
+    if (r.artifact) { try { recordMaterial(st.sessionKey, st.cwd, { artifact: r.artifact }); } catch { /* 忽略 */ } }
+    if (e.toolName === "memorize-lesson") st.lastDraftAt = Date.now();
+  });
+
+  // bash 非零退出补记(仅状态码)
+  pi.on("tool_execution_end", async (event) => {
+    const e = event as { toolName: string; result?: { exitCode?: number; cancelled?: boolean } };
+    if (!state) return;
+    observeToolEnd(state, e.toolName, e.result?.exitCode, !!e.result?.cancelled);
+  });
+
+  // 写管线: 规则段即时 + 风险信号 + 纠正记账/模板起草 + 语义层判别(异步)
+  pi.on("turn_end", async () => {
+    if (!state) return;
+    const st = state;
+    const actions = st.turnActions.splice(0);
+    if (actions.length) {
+      st.recentActions.push(...actions);
+      if (st.recentActions.length > 40) st.recentActions = st.recentActions.slice(-40);
+    }
+    const { immediate } = drainTurn(st);
+    if (immediate.length) {
+      const seg = buildSegment(immediate, st, "即时");
+      if (seg) emitSeg(st, seg, immediate);
+    }
+    const sig = riskSignalOf(actions);
+    if (sig && Date.now() - st.lastRiskNoteAt > 60_000) {
+      st.lastRiskNoteAt = Date.now();
+      try { pi.sendMessage({ customType: "carliber-memory", content: riskMessage(sig), display: true, details: {} }); } catch { /* 忽略 */ }
+    }
+    if (st.correctionThisRun) {
+      for (const id of st.lastRunInjected.slice(0, 3)) recordFailure(id, "注入后用户仍纠正");
+      // v7: 删除模板兜底起草(不再自动生成「纠正: 原话」); 双条件命中才发一句纠正信号(命中文案 AND 有工具动作或上轮有注入)
+      if (actions.length > 0 || st.lastRunInjected.length > 0) {
+        try {
+          pi.sendMessage({
+            customType: "carliber-memory",
+            content: "[纠正信号] 用户纠正了你, 若这是可长期执行的准则, 请调 memorize-lesson 起草(title 一句+可执行 advice, 附 keywords 命令词); 不能照抄用户原话。",
+            display: true, details: {},
+          });
+        } catch { /* 忽略 */ }
+      }
+    }
+    if (actions.length) {
+      const scope = st.scope;
+      void judgeSemantic(actions, scope).then((res) => {
+        if (!res.hits.length && !res.weak.length) return;
+        const due = applySemanticOutcome(res);
+        if (!due.length) return;
+        const im = enqueueDue(st, due);
+        if (im.length) {
+          const seg = buildSegment(im, st, "即时");
+          if (seg) emitSeg(st, seg, im);
+        }
+      }).catch(() => { /* 本地判别失败不阻断 */ });
+    }
+  });
+
+  pi.on("message_end", async (event) => {
+    if (!state) return;
+    const e = event as { message?: { role?: string; content?: unknown } };
+    const msg = e.message;
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) return;
+    try {
+      const text = (msg.content as Array<{ type?: string; text?: string }>).filter((b) => b?.type === "text").map((b) => String(b.text ?? "")).join(" ").replace(/\s+/g, " ").trim();
+      if (text) recordMaterial(state.sessionKey, state.cwd, { assistantMsg: text });
+    } catch { /* 素材失败不阻断 */ }
+  });
+
+  // run 结束: 合并延迟段(回合末) + 空闲刷新交接
+  pi.on("agent_end", async (_event, ctx) => {
+    if (!state) return;
+    const st = state;
+    const c = ctx as unknown as PiCtx | undefined;
+    refreshStatus(c);
+    refreshWidget(c, st.sessionKey);
+    const due = collectEnd(st);
+    if (due.length) {
+      const seg = buildSegment(due, st, "回合末");
+      if (seg) emitSeg(st, seg, due);
+    }
+    st.lastRunInjected = [...st.runInjected];
+    st.runInjected = [];
+    if (Date.now() - lastHandoffAt > HANDOFF_IDLE_MS) {
+      lastHandoffAt = Date.now();
+      void settleSession(st.sessionKey, st.cwd, { final: false }).catch(() => { /* 下次 */ });
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    if (!state) return;
+    const { sessionKey, cwd } = state;
+    try {
+      const child = spawn(process.execPath, [SETTLE_SCRIPT, sessionKey, cwd], { detached: true, stdio: "ignore" });
+      child.unref();
+    } catch {
+      void settleSession(sessionKey, cwd, { final: true }).catch(() => { /* 下次开账补 */ });
+    }
+  });
+
+  // ---- 工具(10) ----
   pi.registerTool({
     name: "task",
     label: "Task Ledger",
-    description:
-      "项目任务台账(跨会话持久; 项目→任务两层, 任务记哪些会话做过)。每项目进行中最多 1 个, 其余排队。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?) 新建并自动归类(project 显式指定项目名/别名; 不指定按 cwd 路径/git根/标题语义归类, 都不中=无项目), when 必填: now=立刻做(成为进行中并由本会话接手, 原进行中任务带进度回排队) | later=排队; 分诊口径: 用户要求插队/紧急/先做这个→now, 其余→later, 拿不准→later 并说明 | continue(id) 本会话接手(进行中任务直接接手; 排队任务仅在项目无进行中时接手并启动) — 未接手不能划步 | step(id,n) 划掉第 n 步 | update(id,title,goal) | move(id,to) 改归属(to=项目名/别名 或 none) | done(id) 完成归档(须进行中且步骤全划完) | cancel(id 或 id 数组) 作废未归档任务(留档, 可批量清陈账) | list(project?,all?) 默认全库按项目分组",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | update(id,title,goal) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) | list(project?)",
     parameters: Type.Object({
       action: StringEnum(["add", "continue", "step", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),
       goal: Type.Optional(Type.String({ description: "add/update: 目标/完成标准" })),
-      steps: Type.Optional(Type.Array(Type.String(), { description: "add: 步骤清单,一次性拆到原子(不可再拆的小步)" })),
-      when: Type.Optional(StringEnum(["now", "later"] as const, { description: "add 必填: now=立刻做(成为进行中, 原进行中带进度回排队) | later=排队" })),
+      steps: Type.Optional(Type.Array(Type.String(), { description: "add: 步骤清单,一次性拆到原子" })),
+      when: Type.Optional(StringEnum(["now", "later"] as const, { description: "add 必填: now=立刻做 | later=排队" })),
       project: Type.Optional(Type.String({ description: "add: 显式指定项目名/别名; list: 只列该项目" })),
-      to: Type.Optional(Type.String({ description: "move: 目标项目名/别名 或 none(无项目); list: all=含归档" })),
-      id: Type.Optional(Type.Union([Type.Number(), Type.Array(Type.Number())], { description: "任务 ID(T 后的数字); cancel 可传数组批量作废, 其余动作仅单个" })),
+      to: Type.Optional(Type.String({ description: "move: 目标项目名/别名 或 none(无项目)" })),
+      id: Type.Optional(Type.Union([Type.Number(), Type.Array(Type.Number())], { description: "任务 ID(T 后的数字); cancel 可传数组" })),
       stepDone: Type.Optional(Type.Number({ description: "step: 划掉第 N 步" })),
+      priority: Type.Optional(Type.Number({ description: "add: 1-9, 大的先做(默认 1)" })),
+      learned: Type.Optional(Type.String({ description: "done/step 归档: 可长期记住的一句话, 没有就不填" })),
+      outcome: Type.Optional(Type.String({ description: "done/step 归档: 结果一句话" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const c = ctx as unknown as Ctx;
-      const refresh = () => { if (c.hasUI) TL.refreshWidget(c.ui.setWidget); };
-      return { content: [{ type: "text", text: TL.executeTaskAction(params, refresh, settleTaskFacts) }], details: {} };
-    },
-  });
-
-  // ---- /tasks /sessions /projects 命令(平移) ----
-  pi.registerCommand("tasks", {
-    description: "carliber-memory: 任务台账(/tasks [all])",
-    handler: async (args, ctx) => {
-      const c = ctx as unknown as Ctx;
-      if (c.hasUI) c.ui.notify(TL.fmtTasks((args ?? "").trim() === "all"), "info");
-    },
-  });
-  pi.registerCommand("sessions", {
-    description: "carliber-memory: 会话台账",
-    handler: async (_args, ctx) => {
-      const c = ctx as unknown as Ctx;
-      if (c.hasUI) c.ui.notify(TL.fmtSessions(), "info");
-    },
-  });
-  pi.registerCommand("projects", {
-    description: "carliber-memory: 项目台账",
-    handler: async (_args, ctx) => {
-      const c = ctx as unknown as Ctx;
-      if (c.hasUI) c.ui.notify(TL.fmtProjects(), "info");
-    },
-  });
-
-  // ---- 工具: retain / recall / forget / resolve / diary / memorize-lesson ----
-
-  /** 任务归档→沉淀拨号(§3 知识侧): facts 候选(去重/更新/矛盾) + diary outcome 补写; 异步不阻塞 */
-  const settleTaskFacts = (t: { id: number; project_id: number; title: string; goal: string | null; steps: string | null }) => {
-    // 归档后检查排队任务(T210): 有排队则提示用户接手/清账, 不依赖沉淀拨号
-    try {
-      const queued = TL.listTasks(t.project_id).filter((q) => q.status === "queued");
-      if (queued.length) {
-        notifyUI(`T${t.id} 已归档; 项目排队 ${queued.length} 条: ${queued.slice(0, 3).map((q) => `T${q.id} ${q.title}`).join(" | ")}${queued.length > 3 ? " …" : ""} — task continue <id> 接手 / task cancel <id> 作废`);
-      }
-    } catch { /* 排队查询失败不阻断归档 */ }
-    if (!sessionSlug) return;
-    void (async () => {
-      try {
-        let steps: string[] = [];
-        try { steps = (JSON.parse(t.steps ?? "[]") as { text: string }[]).map((s) => s.text); } catch { /* 空步骤 */ }
-        const r = await callSettleTask({
-          taskTitle: t.title, taskGoal: t.goal, taskSteps: steps, scope: sessionSlug,
-          activeFacts: factsForLoad(sessionSlug).map((f) => ({ id: f.id, content: f.content })),
-        });
-        const summary: string[] = [];
-        for (const c of r.facts.slice(0, 5)) {
-          const res = settleFact(c.content, c.tags ?? null, sessionSlug, c.action, c.supersedes);
-          if (res.status !== "rejected") summary.push(`${res.status}:${res.id ?? ""}`);
-        }
-      if (r.outcome) updateDiaryOutcome(`T${t.id}`, r.outcome);
-      if (summary.length || r.outcome) notifyUI(`T${t.id} 沉淀: ${summary.join(" ") || "仅流水"}${r.outcome ? ` — ${r.outcome}` : ""}`);
-      await maybeAutoConsolidate(sessionSlug); // M11: 归档沉淀后顺手检查梳理闸门(到期才拨号)
-      } catch { /* 沉淀失败不阻断归档; 宁缺勿乱 */ }
-    })();
-  };
-
-  pi.registerTool({
-    name: "retain",
-    label: "Retain Fact",
-    description: "把事实/偏好/决策写入记忆库(免审, 直接生效)。content 一句话; tags 可选(preference|env|entity|decision); scope 默认当前项目, 填 'global' 为全局; valid_until 可选(ISO 时间, 到期自动退出装载)。重复/包含关系的内容自动去重(recall++)不新建。",
-    parameters: Type.Object({
-      content: Type.String({ description: "事实一句话" }),
-      tags: Type.Optional(Type.String({ description: "标签, 逗号分隔" })),
-      scope: Type.Optional(Type.String({ description: "默认当前项目 slug; 'global' 为全局" })),
-      valid_until: Type.Optional(Type.String({ description: "时效到期时间, ISO 8601" })),
-    }),
-    async execute(_id, params) {
-      const scope = params.scope?.trim() || sessionSlug;
-      if (!scope) return { content: [{ type: "text", text: "Error: 会话未初始化, 无 scope" }], details: {} };
-      const r = retainFact(params.content, params.tags ?? null, scope, params.valid_until ?? null);
-      return {
-        content: [{ type: "text", text: r.status === "created" ? `已记住 [${r.id}] (${scope})` : `已有相近事实 [${r.id}], 已强化(recall++), 未新建` }],
-        details: {},
-      };
-    },
-  });
-
-  pi.registerTool({
-    name: "recall",
-    label: "Recall Facts",
-    description: "按关键词查记忆库: facts(子串, 当前项目+全局, 含已归档) + 会话摘要(命中给 jsonl 绝对路径, 直翻该文件不必扫会话目录)。",
-    parameters: Type.Object({ query: Type.String({ description: "关键词" }) }),
-    async execute(_id, params) {
-      const list = searchFacts(params.query).filter((f) => f.scope === "global" || f.scope === sessionSlug);
-      let text = list.length
-        ? list.map((f) => `[${f.id}] ${f.scope === "global" ? "(全局) " : ""}${f.content}${f.status !== "active" ? ` {${f.status}}` : ""}`).join("\n")
-        : `无匹配事实(${params.query})`;
-      const sess = TL.searchSessions(params.query);
-      if (sess.length) {
-        text += `\n\n会话台账命中 ${sess.length} 条(直翻对应 jsonl):\n` + sess.map((s) =>
-          `[${s.startedAt.slice(0, 10)} ${s.slug}] ${s.summary.slice(0, 70)}\n  → ${s.jsonl ?? `文件未定位(key=${s.sessionKey}), 目录扫描兑底`}`).join("\n");
-      }
+      const c = ctx as unknown as PiCtx | undefined;
+      const cwd = c?.cwd ?? state?.cwd ?? process.cwd();
+      const key = state?.sessionKey ?? "ephemeral";
+      const wm = c?.model?.id ?? writerModel();
+      const text = executeTaskAction(params, { key, cwd, writerModel: wm });
+      refreshWidget(c, key);
       return { content: [{ type: "text", text }], details: {} };
     },
   });
 
   pi.registerTool({
-    name: "forget",
-    label: "Forget Fact",
-    description: "归档一条事实(退出装载, 不物理删除, 可查)。",
-    parameters: Type.Object({ id: Type.String({ description: "事实 id, 如 f:20261121..." }) }),
+    name: "project",
+    label: "Project Ledger",
+    description: "项目台账。用户告知项目名/中文名/描述/别名时立即 update。action: get(name?) | list | update(name, names?, description?, kind?, repo?, paths?) | add(name, names?, description?, kind?, repo?, paths?) | rm | 字段: names=逗号分隔的所有名称(全量替换, 全部等权); kind=work|personal|infra|misc",
+    parameters: Type.Object({
+      action: StringEnum(["get", "list", "update", "add", "rm"] as const, { description: "动作" }),
+      name: Type.Optional(Type.String({ description: "项目名/任一叫法" })),
+      names: Type.Optional(Type.String({ description: "逗号分隔的全部名称/叫法(全量替换, 等权)" })),
+      description: Type.Optional(Type.String({ description: "一句话描述" })),
+      kind: Type.Optional(StringEnum(["work", "personal", "infra", "misc"] as const, { description: "项目类型" })),
+      paths: Type.Optional(Type.String({ description: "逗号分隔的源目录路径" })),
+      repo: Type.Optional(Type.String({ description: "svn/git 地址" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const c = ctx as unknown as PiCtx | undefined;
+      const cwd = c?.cwd ?? state?.cwd ?? process.cwd();
+      return { content: [{ type: "text", text: projectAction(params, { cwd, scope: state?.scope }) }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "retain",
+    label: "Retain Fact",
+    description: "把一条以后会用得到的事实/偏好/决策写入记忆库(免审, 直接生效)。只记将来会被用到的(环境/口径/决策/偏好), 不记过程细节; 重复或包含关系的内容自动去重(recall++)不新建。content 一句话; tags 可选; scope 默认当前项目, 'global' 为全局。",
+    parameters: Type.Object({
+      content: Type.String({ description: "事实一句话" }),
+      tags: Type.Optional(Type.String({ description: "标签, 逗号分隔: preference|env|entity|decision" })),
+      scope: Type.Optional(Type.String({ description: "默认当前项目 scope; 'global' 为全局" })),
+      valid_until: Type.Optional(Type.String({ description: "时效到期时间, ISO 8601" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const scope = params.scope?.trim() || state?.scope || "none";
+      const wm = (ctx as unknown as PiCtx | undefined)?.model?.id ?? writerModel();
+      const r = retainFact(params.content, params.tags ?? null, scope, params.valid_until ?? null, wm);
+      return { content: [{ type: "text", text: r.status === "created" ? `已记住 ${r.id} (${scope})` : `已有相近记忆 ${r.id}, 已强化, 未新建` }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "recall",
+    label: "Recall",
+    description: "找东西的唯一入口, 七类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训 / 项目 / 对话原文(messages 全文)。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。architecture/设计/重写后 也先 recall。",
+    parameters: Type.Object({ query: Type.String({ description: "关键词; 多个词用空格分开" }) }),
     async execute(_id, params) {
-      const ok = archiveFact(params.id);
-      return { content: [{ type: "text", text: ok ? `已归档 ${params.id}` : `Error: 无 active 事实 ${params.id}` }], details: {} };
+      return { content: [{ type: "text", text: searchAll(params.query, { scope: state?.scope ?? "none" }) }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "forget",
+    label: "Forget",
+    description: "撤下一条记忆或教训(用户说「这条不对」「别再提 X」时用; 归档不物理删除)。传 id(f:… 事实)、content 关键词(模糊匹配事实内容)或 title 关键词(匹配教训标题)。",
+    parameters: Type.Object({
+      id: Type.Optional(Type.String({ description: "事实 id, 如 f:…" })),
+      content: Type.Optional(Type.String({ description: "事实内容关键词(模糊匹配)" })),
+      title: Type.Optional(Type.String({ description: "教训标题关键词" })),
+    }),
+    async execute(_id, params) {
+      const scope = state?.scope ?? "none";
+      if (params.id) {
+        const ok = archiveFact(params.id);
+        return { content: [{ type: "text", text: ok ? `已归档记忆 ${params.id}` : `Error: 无 active 事实 ${params.id}` }], details: {} };
+      }
+      if (params.content) {
+        const hits = searchFacts(params.content).filter((f) => f.status === "active" && (f.scope === "global" || f.scope === scope));
+        if (!hits.length) return { content: [{ type: "text", text: `Error: 无匹配的生效事实「${params.content}」` }], details: {} };
+        if (hits.length > 1) {
+          return { content: [{ type: "text", text: `命中 ${hits.length} 条, 给精确关键词或直接传 id:\n${hits.map((f) => `- [${f.id}] ${f.content}`).join("\n")}` }], details: {} };
+        }
+        archiveFact(hits[0].id);
+        return { content: [{ type: "text", text: `已归档记忆 ${hits[0].id} ${hits[0].content}` }], details: {} };
+      }
+      if (params.title) {
+        const l = searchLessons(params.title).find((x) => x.status === "active" && (x.scope === "global" || x.scope === scope));
+        if (!l) return { content: [{ type: "text", text: `Error: 无匹配的生效教训「${params.title}」` }], details: {} };
+        rejectLesson(l.id, "用户一句话否决");
+        return { content: [{ type: "text", text: `已撤下教训「${l.title}」, 30 天内不再自动加回` }], details: {} };
+      }
+      return { content: [{ type: "text", text: "Error: id、content 或 title 必填" }], details: {} };
     },
   });
 
   pi.registerTool({
     name: "resolve",
     label: "Resolve Conflict",
-    description: "裁决冲突事实: 两条 facts 矛盾并存(conflict 状态)时, 用本工具选定保留哪条; 被选条→active, 其余同源冲突条→archived。先 /memory resolve 看冲突清单。",
-    parameters: Type.Object({ id: Type.String({ description: "保留的 conflict 事实 id" }) }),
+    description: "裁决冲突记忆: 两条事实矛盾并存时选定保留哪条; 被选条生效, 同组对立条归档。用户一句话说了留哪个就调它。",
+    parameters: Type.Object({ id: Type.String({ description: "保留的事实 id" }) }),
     async execute(_id, params) {
       const r = resolveConflict(params.id);
-      return { content: [{ type: "text", text: "error" in r ? `Error: ${r.error}` : `已裁决: ${params.id} 生效, 共处理 ${r.resolved} 条` }], details: {} };
+      return { content: [{ type: "text", text: "error" in r ? `Error: ${r.error}` : `已裁决, 共处理 ${r.resolved} 条` }], details: {} };
     },
   });
 
   pi.registerTool({
     name: "diary",
     label: "Diary",
-    description: "工作日记(T213): 只要是干活了都记(含简单任务不值得登台账的)。一个工作单元一条, 同 task_id 或同会话 30min 内同项目标题相似自动合并, 不要每轮对话记一条。action: add(text,outcome?,minutes?,project?) | update(id,text?,outcome?,minutes?) | merge(id, ids) 并条 | list(days?,project?)",
+    description: "工作日记: 只要是干活了都记(含不值得登台账的简单任务)。一个工作单元一条, 同 task_id 或同会话 30min 内同项目标题相似自动合并。action: add(text,outcome?,minutes?,project?) | update(id,text?,outcome?,minutes?) | merge(id, ids) 并条 | list(days?,project?)",
     parameters: Type.Object({
-      action: StringEnum(["add", "update", "merge", "list"] as const, { description: "add 默认" }),
-      text: Type.Optional(Type.String({ description: "add/update: 一句话概括做了什么(≤80字)" })),
-      outcome: Type.Optional(Type.String({ description: "add/update: 结果/结论(≤60字)" })),
-      minutes: Type.Optional(Type.Number({ description: "add/update: 工时(分钟, 可选)" })),
-      project: Type.Optional(Type.String({ description: "add: 项目名/别名; 不填按 cwd 默认项目, 无则无项目" })),
-      id: Type.Optional(Type.Number({ description: "update/merge: 目标条目 id" })),
-      ids: Type.Optional(Type.Array(Type.Number(), { description: "merge: 并入 id 的条目" })),
+      action: StringEnum(["add", "update", "merge", "list"] as const, { description: "动作" }),
+      text: Type.Optional(Type.String({ description: "add/update: 一句话概括做了什么" })),
+      outcome: Type.Optional(Type.String({ description: "add/update: 结果/结论" })),
+      minutes: Type.Optional(Type.Number({ description: "add/update: 工时(分钟)" })),
+      project: Type.Optional(Type.String({ description: "add/list: 项目名/别名" })),
+      id: Type.Optional(Type.Number({ description: "update/merge: 目标条目号" })),
+      ids: Type.Optional(Type.Array(Type.Number(), { description: "merge: 并入 id 的条目号" })),
       days: Type.Optional(Type.Number({ description: "list: 近 N 天(默认 3)" })),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
-      const c = ctx as unknown as Ctx;
-      const text = TL.diaryAction(params, sessionSlug);
-      if (params.action === "list" || /^Error/.test(text)) { if (c.hasUI) c.ui.notify(text, "info"); }
-      return { content: [{ type: "text", text }], details: {} };
+    async execute(_id, params) {
+      const key = state?.sessionKey ?? "ephemeral";
+      const cwd = state?.cwd ?? process.cwd();
+      const projectId = resolveScope(cwd).projectId;
+      return { content: [{ type: "text", text: diaryAction(params, { key, projectId, writerModel: writerModel() }) }], details: {} };
     },
   });
 
   pi.registerTool({
     name: "memorize-lesson",
     label: "Memorize Lesson",
-    description: "起草教训入库(lessons-v5)。user_initiated=true(用户当场令写)→免门禁直接 active;默认 false(agent 自纠)→过门禁(正则可编译/非裸泛词/advice≤3 行/查重, 拒则不落库并返回原因)→分流: high 或无 keywords(语义层)→pending 人审, 其余直接 active。keywords=2-4 个触发关键词(词面匹配 bash 命令/文件路径, 避免裸词 write/cp/ssh)。",
+    description: "被用户纠正、或发现自己反复犯同一类错时, 当场起草一条教训: 过门禁即生效(无需任何人审批), 下次命中自动注入; 新生效的教训会在用户下次开口时被告知。行为准则类(没有可匹配的命令词)会自动常驻每轮提醒。keywords=能匹配 bash 命令/文件路径的 2-4 个词(给不出就不填)。",
     parameters: Type.Object({
       title: Type.String({ description: "教训标题(一句话, 如 'sed -i 脚本改文件')" }),
       advice: Type.String({ description: "可执行指令, ≤3 行" }),
       severity: Type.Optional(Type.String({ description: "low|medium|high(agent 起草上限 high)" })),
-      keywords: Type.Optional(Type.Array(Type.String(), { description: "触发关键词数组, 如 ['svn delete','生产库']" })),
-      user_initiated: Type.Optional(Type.Boolean({ description: "用户当场明示令写教训(如说'写一个教训')时 true,直接 active;agent 自纠默认 false,走 pending 审批" })),
+      keywords: Type.Optional(Type.Array(Type.String(), { description: "触发关键词数组, 如 ['svn delete','生产库']; 避免裸词 write/cp/ssh" })),
+      resident: Type.Optional(Type.Boolean({ description: "true=每轮常驻提醒(用户说「以后每次都提醒」时)" })),
     }),
     async execute(_id, params) {
-      if (!sessionSlug) return { content: [{ type: "text", text: "Error: 会话未初始化" }], details: {} };
-      const origin = params.user_initiated ? "user" : "advisor";
-      const r = insertLessonDraft(params.title.slice(0, 80), params.advice, params.severity ?? "medium", sessionSlug, buildDetectorJson(params.keywords), origin);
+      if (!state) return { content: [{ type: "text", text: "Error: 会话未初始化" }], details: {} };
+      const origin = params.resident || state.correctionThisRun ? "correction" : "agent";
+      const r = insertLesson({
+        title: params.title, advice: params.advice, severity: params.severity ?? "medium",
+        keywords: params.keywords, resident: params.resident === true, scope: state.scope, origin,
+        lastUserMessage: state.lastUserMessage, writerModel: writerModel(),
+      });
       if (!r.ok) {
-        return { content: [{ type: "text", text: `起草被门禁拒绝(未落库): ${r.reason}\n请修正后重试(精确化 keywords / 缩短 advice ≤3 行 / 检查是否与已有教训重复)` }], details: {} };
+        const dup = r.dupOf ? getLesson(r.dupOf) : undefined;
+        return { content: [{ type: "text", text: `未写入: ${r.reason}${dup ? `(已有「${dup.title}」)` : ""}` }], details: {} };
       }
-      const tail = r.status === "active"
-        ? `已写入教训 ${r.id}(active, 直接生效): ${params.title}`
-        : `已起草教训 ${r.id}(pending 待审批): ${params.title}\n审批: /memory lessons --pending 查看, /memory approve ${r.id}`;
-      return { content: [{ type: "text", text: tail }], details: {} };
+      state.lastDraftAt = Date.now();
+      return { content: [{ type: "text", text: `已记下并生效: ${params.title}` }], details: {} };
     },
   });
 
-  // ---- /memory /lesson 命令族(commands.ts) ----
-  registerMemoryCommands(pi, () => sessionSlug);
+  pi.registerTool({
+    name: "context_note",
+    label: "重要内容笔记",
+    description: "保存/管理当前会话「重要内容」原文, 独立外存, 上下文压缩后自动注入回模型, 不依赖摘要; 压缩后必须保留的细节都该存: 精确路径:行号、用户原话/硬约束、关键决策及理由、未完成下一步、验证基线数字、环境坐标; 随做随存, 不要等压缩前才存; action: add(text) | list | remove(id) | clear",
+    parameters: Type.Object({
+      action: StringEnum(["add", "list", "remove", "clear"] as const, { description: "动作" }),
+      text: Type.Optional(Type.String({ description: "add: 重要内容原文 (≤2000 字)" })),
+      id: Type.Optional(Type.String({ description: "remove: 笔记 id (n:…)" })),
+    }),
+    promptSnippet: "context_note(action,text?,id?): 保存重要内容原文, 压缩后自动注入",
+    async execute(_id, params) {
+      try {
+        const key = state?.sessionKey ?? "";
+        const cwd = state?.cwd ?? process.cwd();
+        const scope = state?.scope ?? "none";
+        if (params.action === "add") {
+          const r = addContextNote({ text: params.text ?? "", sessionKey: key, cwd, scope });
+          if (!r.ok) return { content: [{ type: "text", text: `Error: ${r.error}` }], details: {} };
+          const n = listContextNotes(key).length;
+          const text = r.deduped
+            ? `相同内容已存在, 未新建 (${r.note.id}), 本会话共 ${n} 条`
+            : `已保存重要内容 (${r.note.id}), 本会话共 ${n} 条; 压缩完成后会自动注入回上下文`;
+          return { content: [{ type: "text", text }], details: {} };
+        }
+        if (params.action === "list") {
+          const notes = listContextNotes(key);
+          const text = notes.length ? notes.map((n, i) => `${i + 1}. (${n.id}) ${n.text}`).join("\n") : "本会话暂无已保存的重要内容。";
+          return { content: [{ type: "text", text }], details: {} };
+        }
+        if (params.action === "remove") {
+          const id = params.id?.trim();
+          if (!id) return { content: [{ type: "text", text: "Error: 需要 id" }], details: {} };
+          const ok = removeContextNote(id, key);
+          return { content: [{ type: "text", text: ok ? `已删除 ${id}` : `未找到 ${id}` }], details: {} };
+        }
+        const cleared = clearContextNotes(key);
+        return { content: [{ type: "text", text: `已清空本会话重要内容 (${cleared} 条)` }], details: {} };
+      } catch (err) {
+        return { content: [{ type: "text", text: `Error: ${(err as Error).message}` }], details: {} };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "context_compact",
+    label: "压缩上下文",
+    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由 pi 原生完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 建议参考线 200k/350k/500k tokens 自行判断; instructions 可选, 写本次摘要特别要保留的重点",
+    parameters: Type.Object({
+      instructions: Type.Optional(Type.String({ description: "可选: 本次摘要特别要保留的重点" })),
+    }),
+    promptSnippet: "context_compact(instructions?): 自行决定压缩时机 (轮间执行, 不打断任务)",
+    async execute(_id, params) {
+      if (state?.compacting) return { content: [{ type: "text", text: "压缩正在进行中, 无需重复调用。" }], details: {} };
+      pendingCompact = true;
+      compactInstructions = params.instructions?.trim() || undefined;
+      return { content: [{ type: "text", text: "已安排轮间压缩: 本轮结束后自动执行, 不打断当前工作; 压缩完成后你保存的重要内容会自动注入回上下文。" }], details: {} };
+    },
+  });
+
+  registerMemoryCommands(pi, {
+    getKey: () => state?.sessionKey ?? "",
+    getCwd: () => state?.cwd ?? process.cwd(),
+    getScope: () => state?.scope ?? "none",
+  });
 }

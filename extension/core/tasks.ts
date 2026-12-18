@@ -1,0 +1,304 @@
+/**
+ * tasks.ts — 任务台账 (v6 §11.1): 项目→任务两级, 每项目进行中 ≤1, 排队按 priority DESC, id ASC
+ */
+import { now } from "./base.ts";
+import { getRec, insertRec, listRecs, nextSeq, updateRec, type Rec } from "./store.ts";
+import { classifyProject, findProjectByName, getProject, listProjects, resolveScope } from "./scope.ts";
+import { addDiary, retainFact } from "./facts.ts";
+
+export interface Step { text: string; done: boolean }
+export interface Task {
+  id: number; recId: string; projectId: number | null; title: string; goal: string | null;
+  steps: Step[]; status: string; priority: number; sessionKeys: string[];
+  created_at: string; updated_at: string | null; done_at: string | null;
+}
+
+export function recToTask(r: Rec): Task {
+  const d = r.data ?? {};
+  return {
+    id: Number(String(r.id).replace(/^T/, "")), recId: r.id,
+    projectId: d.project_id == null ? null : Number(d.project_id),
+    title: r.title, goal: r.body ?? null,
+    steps: Array.isArray(d.steps) ? d.steps.map((s: any) => ({ text: String(s?.text ?? ""), done: !!s?.done })) : [],
+    status: r.status, priority: Number(d.priority ?? 1),
+    sessionKeys: Array.isArray(d.session_keys) ? d.session_keys.map(String) : [],
+    created_at: r.created_at, updated_at: r.updated_at, done_at: d.done_at ?? null,
+  };
+}
+
+export function getTask(n: number): Task | undefined {
+  const r = getRec(`T${n}`);
+  return r && r.kind === "task" ? recToTask(r) : undefined;
+}
+
+function rank(status: string): number {
+  if (status === "active") return 0;
+  if (status === "queued") return 1;
+  return 2;
+}
+
+export function listTasks(pid?: number | null, all = false): Task[] {
+  const tasks = listRecs("task").map(recToTask)
+    .filter((t) => pid === undefined || t.projectId === pid)
+    .filter((t) => all || t.status === "active" || t.status === "queued");
+  return tasks.sort((a, b) => rank(a.status) - rank(b.status)
+    || (a.status === "queued" ? (b.priority - a.priority) || (a.id - b.id) : a.status === "active" ? a.id - b.id : b.id - a.id));
+}
+
+export function projectSlugOf(pid: number | null): string {
+  if (pid == null) return "无项目";
+  return getProject(pid)?.slug ?? `#${pid}`;
+}
+
+export function taskLine(t: Task, key?: string): string {
+  const steps = t.steps.length ? ` [${t.steps.filter((s) => s.done).length}/${t.steps.length}]` : "";
+  const mine = key && t.sessionKeys.includes(key) ? " · 本会话已接手" : "";
+  const pri = t.status === "queued" && t.priority > 1 ? ` (p${t.priority})` : "";
+  return `T${t.id} ${t.title}${steps}${mine}${pri}`;
+}
+
+function demoteActive(pid: number, excludeId?: number): Task[] {
+  const out: Task[] = [];
+  for (const t of listRecs("task", { scopes: [`p:${pid}`] }).map(recToTask)) {
+    if (t.status !== "active" || t.id === excludeId) continue;
+    updateRec(t.recId, { status: "queued" }, { type: "record.status", extra: { demoted_by: "active-cap" } });
+    out.push(t);
+  }
+  return out;
+}
+
+export function sessionCurrentTasks(key: string): Task[] {
+  return listRecs("task").map(recToTask)
+    .filter((t) => (t.status === "active" || t.status === "queued") && t.sessionKeys.includes(key));
+}
+
+export function sessionHasTask(key: string): boolean {
+  return sessionCurrentTasks(key).length > 0;
+}
+
+export interface TaskParams {
+  action: string; title?: string; goal?: string; steps?: string[];
+  when?: string; project?: string; to?: string; id?: number | number[];
+  stepDone?: number; priority?: number; learned?: string; outcome?: string;
+}
+
+export interface TaskCtx { key: string; cwd: string; writerModel?: string }
+
+function archiveTask(t: Task, extra: { learned?: string; outcome?: string }, key: string, writerModel?: string): void {
+  const doneAt = now();
+  const rec = getRec(t.recId)!;
+  updateRec(t.recId, { status: "done", data: { ...(rec.data ?? {}), done_at: doneAt } }, { type: "record.status" });
+  addDiary({ key, projectId: t.projectId, title: t.title, outcome: extra.outcome ?? null, taskId: t.recId, writerModel });
+  if (extra.learned?.trim()) {
+    const scope = t.projectId == null ? "none" : `p:${t.projectId}`;
+    retainFact(extra.learned.trim().slice(0, 60), null, scope, null, writerModel);
+  }
+}
+
+export function executeTaskAction(p: TaskParams, ctx: TaskCtx): string {
+  if (p.action === "list") {
+    const all = false;
+    const pid = p.project ? findProjectByName(p.project)?.id : undefined;
+    if (p.project && pid === undefined) return `Error: 未注册项目 ${p.project}`;
+    return fmtTasks(all, ctx.key, pid);
+  }
+  if (p.action === "add") {
+    const title = (p.title ?? "").trim();
+    if (!title) return "Error: title 必填";
+    if (p.when !== "now" && p.when !== "later") return "Error: when 必填(now|later)";
+    let proj = null as ReturnType<typeof findProjectByName> | null;
+    if (p.project) {
+      proj = findProjectByName(p.project) ?? null;
+      if (!proj) return `Error: 未注册项目 ${p.project}(先 /projects add)`;
+    } else {
+      proj = classifyProject(title);
+    }
+    const pid = proj?.id ?? null;
+    let pri = Number(p.priority ?? 1);
+    if (!Number.isInteger(pri) || pri < 1 || pri > 9) pri = 1;
+    const steps: Step[] = (Array.isArray(p.steps) ? p.steps : []).map((s) => ({ text: String(s), done: false }));
+    const prevActive = p.when === "now" && pid != null ? demoteActive(pid) : [];
+    const seq = nextSeq("task_seq");
+    const id = `T${seq}`;
+    const status = p.when === "now" ? "active" : "queued";
+    insertRec({
+      id, kind: "task", scope: pid == null ? "none" : `p:${pid}`, status, title: title.slice(0, 100),
+      body: p.goal?.trim() || null,
+      data: {
+        project_id: pid, goal: p.goal?.trim() || null, steps, priority: pri,
+        session_keys: p.when === "now" ? [ctx.key] : [], done_at: null,
+        ...(ctx.writerModel ? { writer_model: ctx.writerModel } : {}),
+      },
+      counters: {}, actor: "agent",
+    });
+    const projText = pid == null ? "【无项目】" : `→ ${projectSlugOf(pid)}`;
+    const demotedText = prevActive.length ? `; 原进行中回排队: ${prevActive.map((t) => `T${t.id}`).join(", ")}` : "";
+    return `已创建 T${seq}: ${title} (${steps.length} 步) ${projText} — ${p.when === "now" ? "立即进行中" : "排队"}${demotedText}`;
+  }
+  if (p.action === "continue") {
+    if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
+    const t = getTask(p.id);
+    if (!t) return `Error: 无任务 T${p.id}`;
+    if (t.status !== "active" && t.status !== "queued") return `Error: T${p.id} 已归档, 不能接手`;
+    let demoted: Task[] = [];
+    if (t.projectId != null) demoted = demoteActive(t.projectId, t.id).filter((x) => x.id !== t.id);
+    const rec = getRec(t.recId)!;
+    const keys = t.sessionKeys.includes(ctx.key) ? t.sessionKeys : [...t.sessionKeys, ctx.key];
+    updateRec(t.recId, { status: "active", data: { ...(rec.data ?? {}), session_keys: keys } }, { type: "record.status" });
+    return `已接手 T${t.id}: ${t.title}${demoted.length ? `; 原进行中回排队: ${demoted.map((x) => `T${x.id}`).join(", ")}` : ""}`;
+  }
+  if (p.action === "step") {
+    if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
+    const t = getTask(p.id);
+    if (!t) return `Error: 无任务 T${p.id}`;
+    if (t.status !== "active") return `Error: T${p.id} 非进行中; 先 task continue ${p.id}`;
+    if (!t.sessionKeys.includes(ctx.key)) return `Error: T${p.id} 本会话未接手; 先 task continue ${p.id}`;
+    const idx = Number(p.stepDone ?? 0) - 1;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= t.steps.length) return `Error: stepDone 越界(1..${t.steps.length})`;
+    const steps = t.steps.map((s, i) => (i === idx ? { ...s, done: true } : s));
+    const rec = getRec(t.recId)!;
+    const allDone = steps.length > 0 && steps.every((s) => s.done);
+    updateRec(t.recId, { data: { ...(rec.data ?? {}), steps } }, { type: "record.status" });
+    const updated = getTask(p.id)!;
+    if (allDone) {
+      archiveTask(updated, { learned: p.learned, outcome: p.outcome }, ctx.key, ctx.writerModel);
+      return `T${p.id} 全部步骤划完, 已归档`;
+    }
+    return `T${p.id} 已划掉第 ${p.stepDone} 步 (${steps.filter((s) => s.done).length}/${steps.length})`;
+  }
+  if (p.action === "update") {
+    if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
+    const t = getTask(p.id);
+    if (!t) return `Error: 无任务 T${p.id}`;
+    updateRec(t.recId, {
+      ...(p.title !== undefined ? { title: p.title.trim().slice(0, 100) } : {}),
+      ...(p.goal !== undefined ? { body: p.goal.trim() || null } : {}),
+    }, { type: "record.status", actor: "agent" });
+    return `已更新 T${t.id}`;
+  }
+  if (p.action === "move") {
+    if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
+    const t = getTask(p.id);
+    if (!t) return `Error: 无任务 T${p.id}`;
+    const to = String(p.to ?? "").trim();
+    if (!to) return "Error: to 必填(项目名/别名 或 none)";
+    let pid: number | null = null;
+    if (to !== "none") {
+      const proj = findProjectByName(to);
+      if (!proj) return `Error: 未注册项目 ${to}`;
+      pid = proj.id;
+    }
+    const rec = getRec(t.recId)!;
+    const demoted = pid != null && t.status === "active" ? demoteActive(pid, t.id) : [];
+    let status = t.status;
+    if (demoted.length && t.status === "active") status = "queued";
+    updateRec(t.recId, {
+      scope: pid == null ? "none" : `p:${pid}`, status,
+      data: { ...(rec.data ?? {}), project_id: pid },
+    }, { type: "record.status", actor: "agent" });
+    return `T${t.id} 已归到 ${pid == null ? "无项目" : projectSlugOf(pid)}${demoted.length ? `; 目标项目已有进行中, 本任务转排队` : ""}`;
+  }
+  if (p.action === "done") {
+    if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
+    const t = getTask(p.id);
+    if (!t) return `Error: 无任务 T${p.id}`;
+    if (t.status !== "active" && t.status !== "queued") return `Error: T${p.id} 已归档`;
+    archiveTask(t, { learned: p.learned, outcome: p.outcome }, ctx.key, ctx.writerModel);
+    return `T${t.id} 已归档${p.outcome ? `: ${p.outcome.slice(0, 40)}` : ""}`;
+  }
+  if (p.action === "cancel") {
+    const ids = Array.isArray(p.id) ? p.id : (typeof p.id === "number" ? [p.id] : []);
+    if (!ids.length) return "Error: id 必填(任务号或数组)";
+    const done: number[] = [];
+    const miss: number[] = [];
+    for (const n of ids) {
+      const t = getTask(Number(n));
+      if (!t || (t.status !== "active" && t.status !== "queued")) { miss.push(Number(n)); continue; }
+      updateRec(t.recId, { status: "cancelled" }, { type: "record.status", actor: "agent" });
+      done.push(t.id);
+    }
+    return `已作废 ${done.length} 条${done.length ? `: ${done.map((n) => `T${n}`).join(", ")}` : ""}${miss.length ? `; 跳过无效: ${miss.map((n) => `T${n}`).join(", ")}` : ""}`;
+  }
+  return `Error: 未知 action ${p.action}`;
+}
+
+export function fmtTasks(all: boolean, key?: string, pid?: number): string {
+  const rows = listTasks(pid, all);
+  if (!rows.length) return all ? "(无任务)" : "(无进行中/排队任务)";
+  const byProj = new Map<number | null, Task[]>();
+  for (const t of rows) {
+    if (!byProj.has(t.projectId)) byProj.set(t.projectId, []);
+    byProj.get(t.projectId)!.push(t);
+  }
+  const out: string[] = [];
+  for (const [p, list] of byProj) {
+    out.push(`[${projectSlugOf(p)}]`);
+    for (const t of list) out.push(`  ${t.status === "done" ? "✓" : t.status === "cancelled" ? "✗" : "·"} ${taskLine(t, key)}${t.goal ? ` — ${t.goal.slice(0, 40)}` : ""}`);
+  }
+  return out.join("\n");
+}
+
+/** 台账段(注入 system 的独立 section): 进行中/排队/本会话接手清单; 无任务返回 undefined */
+export function ledgerText(key: string, cwd: string): string | undefined {
+  void cwd;
+  const active = listTasks(undefined, false).filter((t) => t.status === "active");
+  const queued = listTasks(undefined, false).filter((t) => t.status === "queued");
+  const mine = sessionCurrentTasks(key);
+  if (!active.length && !queued.length && !mine.length) return undefined;
+  const lines: string[] = [];
+  if (active.length) lines.push(`▣ 进行中: ${active.map((t) => `[${projectSlugOf(t.projectId)}] ${taskLine(t, key)}`).join(" · ")}`);
+  else lines.push("▣ 进行中: 无");
+  if (queued.length) lines.push(`▦ 排队 ${queued.length} (按优先级): ${queued.slice(0, 8).map((t) => `${taskLine(t, key)}`).join(" · ")}`);
+  if (mine.length) {
+    lines.push("◇ 本会话接手: " + mine.map((t) => `T${t.id} ${t.title}`).join("; "));
+    for (const t of mine) {
+      if (!t.steps.length) continue;
+      lines.push(`  T${t.id}: ${t.steps.map((s, i) => `${s.done ? "[x]" : "[ ]"} ${i + 1}.${s.text}`).join(" ")}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/** 全库任务计数摘要(footer 右上): `进行中 N · 排队 M` */
+export function taskCountsText(): string {
+  const all = listTasks(undefined, false);
+  const active = all.filter((t) => t.status === "active").length;
+  const queued = all.filter((t) => t.status === "queued").length;
+  return `进行中 ${active} · 排队 ${queued}`;
+}
+
+const WIDGET_MAX_LINES = 3;
+
+/** 任务卡 widget(pi aboveEditor, 至多 3 行): 标题+进度条 / 已完成摘要 / 下一步; 无接手 → 空(隐藏) */
+export function widgetLines(key: string | undefined): string[] {
+  const all = listTasks(undefined, false);
+  const mine = key ? all.filter((t) => t.status === "active" && t.sessionKeys.includes(key)) : [];
+  if (!mine.length) return [];
+  const t = mine[0];
+  const steps = t.steps ?? [];
+  const done = steps.filter((s) => s.done).length;
+  const total = steps.length;
+  const undone = steps.map((s, i) => ({ s, i })).filter((x) => !x.s.done);
+  const bar = total ? ` ${"▰".repeat(done)}${"▱".repeat(total - done)}` : "";
+  const lines: string[] = [
+    `▣ T${t.id} ${t.title}${total ? ` [${done}/${total}]` : ""}${bar}${mine.length > 1 ? ` +${mine.length - 1}` : ""}`,
+  ];
+  const doneText = steps.map((s, i) => (s.done ? `${i + 1} ${s.text}` : "")).filter(Boolean).join(" · ");
+  if (doneText) lines.push(`已完成 ${doneText}`);
+  if (!total) lines.push("▸ 下一步 未拆步骤 · /tasks 看全");
+  else if (!undone.length) lines.push("▸ 下一步 全部划完, /task done 归档");
+  else {
+    const next = undone[0];
+    const rest = undone.length > 1 ? ` (另 ${undone.length - 1} 步)` : "";
+    lines.push(`▸ 下一步 ${next.i + 1} ${next.s.text}${rest} · /tasks 看全`);
+  }
+  return lines.slice(0, WIDGET_MAX_LINES);
+}
+
+export function resolveProjectId(name: string): number | null {
+  return findProjectByName(name)?.id ?? null;
+}
+
+export function allProjects() {
+  return listProjects();
+}

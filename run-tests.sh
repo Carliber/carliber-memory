@@ -1,18 +1,24 @@
 #!/bin/bash
-# lessons-v5 测试入口: 沙箱库(真实 schema 空结构) → 共享层单测 + 加载检查 + e2e + DSH 冒烟
+# carliber-memory v6 测试入口(唯一入口)
+# - 每个测试一个空沙箱目录(CARLIBER_STATE_DIR), 内核自建 schema, 绝不碰真库(assertSandbox 双保险)
+# - 全程零网络/零远程模型; 本地判别模型存在时才加载(测试不依赖它)
+# 用法: ./run-tests.sh                 # 全部
+#       ./run-tests.sh lessons compile  # 只跑指定(文件名去 .test.ts)
 set -u
 set -o pipefail
 cd "$(dirname "$0")"
-FILTER='Warning\|--trace\|ExperimentalWarning'
+LIST="${*:-lessons records compile observe surface context v7}"
+export CARLIBER_TEST=1
+export CARLIBER_AGENTS_MD=/nonexistent-agents.md
 fail=0
-for t in test-lessons-v5 test-v5-load test-v5-e2e test-v5-dsh test-v5-rule; do
+for name in $LIST; do
+  f="tests/$name.test.ts"
+  [ -f "$f" ] || f="tests/$name"
   TMPD=$(mktemp -d)
-  export CARLIBER_STATE_DIR="$TMPD"
-  # facts.db/tasks.db 用真实库 schema 建空表(多表, 手建追不完); lessons.db 由 store.ts migrate 自建
-  for db in facts tasks; do sqlite3 ~/.local/state/carliber-memory/$db.db ".schema" | sqlite3 "$TMPD/$db.db"; done
-  echo "=== $t ==="
-  if node extension/$t.ts 2>&1 | grep -v "$FILTER"; then :; else fail=1; echo "  ↑ exit≠0"; fi
+  CARLIBER_STATE_DIR="$TMPD" node "$f" 2>&1 | grep -v 'ExperimentalWarning\|--trace-warnings'
+  rc=${PIPESTATUS[0]}
   rm -rf "$TMPD"
+  if [ "$rc" -ne 0 ]; then fail=1; echo "  ✗ $name exit=$rc"; else echo "  ✓ $name"; fi
 done
 echo "=== 总结 ==="
 [ $fail -eq 0 ] && echo "ALL TESTS PASSED" || echo "SOME FAILED"

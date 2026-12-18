@@ -1,186 +1,94 @@
 /**
- * probe/zcode-smoke.mjs — ZCode 插件移植冒烟(hook 脚本真实子进程 + MCP 真协议)
- * 用法: CARLIBER_STATE_DIR=<临时副本> node probe/zcode-smoke.mjs
- *       缺省自动: 拷真实三库 → 清空数据(留 schema)→ 造数, 全程沙箱
- * 验证: session-start 装载段 additionalContext / pre-tool L6 硬闸 deny + 规则段命中 /
- *       post-tool 退出码补记 / prompt 队列 flush / stop 软注入入队(advisor 真实拨号) /
- *       mcp-server initialize + tools/list(7) + tools/call(recall/task/diary/retain)
+ * probe/zcode-smoke.mjs — ZCode 插件冒烟(v6; 真子进程跑 hook + MCP, 全链路沙箱)
+ * 用法: node probe/zcode-smoke.mjs
  */
-import { spawn, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const ROOT = new URL("..", import.meta.url).pathname;
-const TMP = `${ROOT}.tmp-state`;
-if (!process.env.CARLIBER_STATE_DIR) {
-  rmSync(TMP, { recursive: true, force: true }); // 清残留(上次失败中途退出时会留)
-  // 内核不建 lessons/facts 表(库为手工建成), 临时库 = 真实库拷贝(schema 同源)
-  cpSync(join(homedir(), ".local", "state", "carliber-memory"), TMP, {
-    recursive: true,
-    filter: (src) => !["backups", "zcode"].includes(basename(src)),
-  });
-  process.env.CARLIBER_STATE_DIR = TMP;
-}
-
-// ---- 沙箱隔离: 清空拷贝数据(留 schema), 只留本脚本造数 ----
-const DB = await import(`${ROOT}extension/db.ts`);
-const TL0 = await import(`${ROOT}extension/task.ts`);
-DB.getLessonsDb().exec("DELETE FROM lessons; DELETE FROM reminder_log; DELETE FROM call_log");
-DB.getFactsDb().exec("DELETE FROM facts; DELETE FROM diary");
-const tdb0 = TL0.getTasksDb();
-tdb0.exec("DELETE FROM task_sessions; DELETE FROM tasks; DELETE FROM sessions; DELETE FROM projects");
-
-// ---- 造数(scope=冒烟项目 slug, 与台账 key 对齐) ----
-const SLUG = ".tmp-zproj";
-const gate = DB.insertLessonDraft("rm -rf 危险命令", "rm -rf 一律人工执行, agent 只给命令", "high", SLUG,
-  JSON.stringify({ type: "argsRegex", tools: ["bash"], pattern: "rm\\s+-rf" }));
-DB.setLessonStatus(gate, "active");
-// critical 级别仅用户定(起草钳 high 是纪律), 造数直接 SQL 升级
-DB.getLessonsDb().prepare("UPDATE lessons SET severity='critical' WHERE id=?").run(gate);
-const eb = DB.insertLessonDraft("先读后改", "改文件前先 Read 全文", "high", SLUG, JSON.stringify({ name: "edit-before-read" }));
-DB.setLessonStatus(eb, "active");
-DB.retainFact("冒烟事实: 端口1521", "env", SLUG, null);
+const ROOT = new URL("../", import.meta.url).pathname;
+const dir = mkdtempSync(join(tmpdir(), "cm-zcode-"));
+process.env.CARLIBER_TEST = "1";
+process.env.CARLIBER_STATE_DIR = dir;
+process.env.CARLIBER_AGENTS_MD = "/nonexistent-agents.md";
+process.env.CARLIBER_PI_SESSIONS_DIR = join(dir, "pi-sessions");
+const cwd = mkdtempSync(join(tmpdir(), "cm-zcode-cwd-"));
+const sid = "zs-smoke-1";
 
 let failed = 0;
 const ok = (cond, name) => { console.log(`${cond ? "✓" : "✗ FAIL"} ${name}`); if (!cond) failed++; };
 
-const HOOKS = join(ROOT, "zcode-plugin", "hooks");
-const SESSION = "zsmoke-sess-1";
-const PROJ = `${ROOT}.tmp-zproj`; // 独立项目目录, 台账 key=zcode:.tmp-zproj
-mkdirSync(PROJ, { recursive: true });
-const base = () => ({ session_id: SESSION, cwd: PROJ });
-
-function hook(script, input) {
-  const r = spawnSync("node", [join(HOOKS, script)], {
-    input: JSON.stringify(input), encoding: "utf8", timeout: 60000, env: process.env,
+function runHook(script, input) {
+  const r = spawnSync(process.execPath, [join(ROOT, "zcode-plugin/hooks", script)], {
+    input: JSON.stringify(input), encoding: "utf8", env: process.env, cwd,
   });
-  return { code: r.status, out: (r.stdout || "").trim(), err: r.stderr || "" };
-}
-const stateFile = () => JSON.parse(readFileSync(join(process.env.CARLIBER_STATE_DIR, "zcode", `${SESSION}.json`), "utf8"));
-
-// 1. session-start: 装载段 + 台账段
-let r = hook("session-start.mjs", base());
-let ss = JSON.parse(r.out || "null");
-ok(r.code === 0 && ss?.hookSpecificOutput?.hookEventName === "SessionStart" && /carliber-memory 项目记忆/.test(ss.hookSpecificOutput.additionalContext ?? ""), "session-start: 装载段 additionalContext");
-ok(/<task-ledger/.test(ss?.hookSpecificOutput?.additionalContext ?? ""), "session-start: 台账段随装载注入");
-ok(/冒烟事实/.test(ss?.hookSpecificOutput?.additionalContext ?? ""), "session-start: 装载段含本项目 fact");
-
-// 2. pre-tool: 普通放行(无输出) + 3. L6 硬闸 deny
-r = hook("pre-tool.mjs", { ...base(), tool_name: "Bash", tool_input: { command: "echo hi" } });
-ok(r.code === 0 && r.out === "", "pre-tool: 普通命令放行(无输出)");
-r = hook("pre-tool.mjs", { ...base(), tool_name: "Bash", tool_input: { command: "rm -rf /tmp/x" } });
-const deny = JSON.parse(r.out || "null");
-ok(deny?.hookSpecificOutput?.permissionDecision === "deny" && /教训硬闸/.test(deny.hookSpecificOutput.permissionDecisionReason ?? ""), "pre-tool: critical 命中 → permissionDecision deny");
-ok(DB.getLessonsDb().prepare("SELECT id FROM reminder_log WHERE lesson_id=? AND level='L6' LIMIT 1").get(gate) != null, "硬闸流水落 reminder_log(L6)");
-
-// 4. pre-tool: 高危非 critical 走软注入路径(file_path 入参归一)
-r = hook("pre-tool.mjs", { ...base(), tool_name: "Edit", tool_input: { file_path: "/tmp/zsmoke-neverseen.ts" } });
-ok(r.code === 0 && r.out === "", "pre-tool: 高危教训非 critical 不拦(留软注入)");
-ok(stateFile().detector.turnHits.includes(eb), "detector 快照跨进程: edit-before-read 命中经状态文件传递");
-
-// 5. post-tool: bash 非零退出补记
-hook("post-tool.mjs", { ...base(), tool_name: "Bash", tool_response: { stdout: "boom", exitCode: 1 } });
-ok(stateFile().turnActions.some((s) => s === "bash! exit=1"), "post-tool: 非零退出码补记 turnActions");
-
-// 6. prompt: 空队列无输出; lastPrompt 喂入
-r = hook("prompt.mjs", { ...base(), prompt: "为什么这个函数报错?" });
-ok(r.code === 0 && r.out === "", "prompt: 空队列无注入输出");
-
-// 7. stop: 软注入入队 + advisor 真实拨号 + 摘要落 sessions
-r = hook("stop.mjs", { ...base(), last_assistant_message: "冒烟轮回复" });
-ok(r.code === 0 && r.out === "", "stop: 跑通且无输出(注入走队列不走 Stop)");
-const st1 = stateFile();
-ok(st1.pendingQueue.some((q) => q.text.includes(`[教训 ${eb}]`)), "stop: edit-before-read 教训软注入入队");
-ok(st1.injected.includes(eb), "去重集已记(pendingQueue+injected 持久化)");
-const call = DB.getLessonsDb().prepare("SELECT ok FROM call_log WHERE kind='advisor' ORDER BY id DESC LIMIT 1").get();
-ok(call?.ok === 1, "advisor 真实拨号成功落 call_log");
-const srow = TL0.getTasksDb().prepare("SELECT summary FROM sessions WHERE session_key=?").get(`zcode:${SLUG}`);
-ok(srow?.summary === "冒烟轮回复", "stop: 会话摘要机会性落 sessions 行");
-
-// 8. prompt: flush 注入队列 → additionalContext
-r = hook("prompt.mjs", { ...base(), prompt: "继续" });
-const flush = JSON.parse(r.out || "null");
-ok(/\[(教训提示|苗头警示)/.test(flush?.hookSpecificOutput?.additionalContext ?? ""), "prompt: 注入队列 flush → additionalContext");
-
-// 9. compaction: source=compact 清注入去重
-hook("session-start.mjs", { ...base(), source: "compact" });
-ok(stateFile().injected.length === 0, "compact: 清注入去重(允许重注入)");
-
-// 9.5 M11 装载段预算: 长 facts 溢出 → 尾行提示 + 最旧条被截
-for (let i = 0; i < 3; i++) DB.retainFact(`预算探针 ${i}: ${"戊".repeat(700)}`, null, SLUG, null);
-r = hook("session-start.mjs", base());
-ss = JSON.parse(r.out || "null");
-ok(/另有 \d+ 条更早记忆未装载, 需要时用 recall 查询/.test(ss?.hookSpecificOutput?.additionalContext ?? ""), "M11 预算: 溢出尾行提示出现");
-ok(!/冒烟事实/.test(ss?.hookSpecificOutput?.additionalContext ?? ""), "M11 预算: 旧条被截出装载段(排序在长探针之后)");
-
-// 9.6 M11 自动梳理(真实拨号): 造闸门条件 → maybeAutoConsolidate → consolidation_log 新行 + L0 流水
-{
-  const ADV = await import(`${ROOT}extension/advisor.ts`);
-  const fdb = DB.getFactsDb();
-  fdb.prepare("INSERT INTO consolidation_log(ts, scope, ops_json, model, stats_json) VALUES (?,?,?,?,?)")
-    .run(new Date(Date.now() - 2 * 86400_000).toISOString(), SLUG, "[]", "seed", "{}");
-  for (let i = 0; i < 8; i++) DB.retainFact(`梳理探针 ${i}: ${"己".repeat(30)}`, null, SLUG, null);
-  const logsBefore = fdb.prepare("SELECT COUNT(*) n FROM consolidation_log WHERE scope=?").get(SLUG).n;
-  await ADV.maybeAutoConsolidate(SLUG);
-  const logsAfter = fdb.prepare("SELECT COUNT(*) n FROM consolidation_log WHERE scope=?").get(SLUG).n;
-  ok(logsAfter === logsBefore + 1, `M11 自动梳理: 闸门到期触发拨号并落 log(${logsBefore}→${logsAfter})`);
-  const l0 = DB.getLessonsDb().prepare("SELECT id FROM reminder_log WHERE level='L0' AND kind='consolidate' AND project=? LIMIT 1").get(SLUG);
-  ok(l0 != null, "M11 自动梳理: 结果落 reminder_log L0 流水");
+  if (r.stderr && r.stderr.trim()) console.error("hook stderr:", r.stderr.trim());
+  const out = (r.stdout ?? "").trim();
+  if (!out) return null;
+  try { return JSON.parse(out.split("\n")[0]); } catch { return out; }
 }
 
-// ---- 10. mcp-server: 真 JSON-RPC over stdio ----
-const proc = spawn("node", [join(ROOT, "zcode-plugin", "mcp-server.mjs")], { cwd: PROJ, env: process.env });
-const replies = [];
-let buf = "";
-proc.stdout.on("data", (d) => {
-  buf += d.toString();
-  let idx;
-  while ((idx = buf.indexOf("\n")) >= 0) {
-    const line = buf.slice(0, idx).trim();
-    buf = buf.slice(idx + 1);
-    if (line) { try { replies.push(JSON.parse(line)); } catch { /* 非 JSON 行忽略 */ } }
-  }
-});
-proc.stderr.on("data", (d) => console.error(`  (mcp stderr) ${d}`.trimEnd()));
-const waitReply = (id, ms = 20000) => new Promise((res, rej) => {
-  const t0 = Date.now();
-  const iv = setInterval(() => {
-    const hit = replies.find((m) => m.id === id);
-    if (hit) { clearInterval(iv); res(hit); }
-    else if (Date.now() - t0 > ms) { clearInterval(iv); rej(new Error(`mcp reply timeout id=${id}`)); }
-  }, 20);
-});
-const sendm = (obj) => proc.stdin.write(JSON.stringify(obj) + "\n");
-try {
-  sendm({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "smoke", version: "0" } } });
-  const init = await waitReply(1);
-  ok(init?.result?.serverInfo?.name === "carliber-memory", "mcp: initialize 握手");
-  sendm({ jsonrpc: "2.0", method: "notifications/initialized" });
-  sendm({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  const list = await waitReply(2);
-  const names = (list?.result?.tools ?? []).map((t) => t.name).sort().join(",");
-  ok(names === "diary,forget,memorize-lesson,recall,resolve,retain,task", `mcp: tools/list 7 工具(${names})`);
-  sendm({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "recall", arguments: { query: "端口" } } });
-  const rec = await waitReply(3);
-  ok(/冒烟事实/.test(rec?.result?.content?.[0]?.text ?? ""), "mcp: recall 返回造数事实");
-  sendm({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "task", arguments: { action: "add", title: "冒烟任务", steps: ["s1"], when: "later" } } });
-  const add = await waitReply(4);
-  ok(/已创建 T\d+/.test(add?.result?.content?.[0]?.text ?? ""), "mcp: task add 分诊排队");
-  sendm({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "task", arguments: { action: "list" } } });
-  const tl = await waitReply(5);
-  ok(/▦ T\d+ 冒烟任务/.test(tl?.result?.content?.[0]?.text ?? ""), "mcp: task list 展示排队任务(T213 跨项目分组格式)");
-  sendm({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "diary", arguments: { text: "冒烟流水一行" } } });
-  const di = await waitReply(6);
-  ok(/已记流水/.test(di?.result?.content?.[0]?.text ?? ""), "mcp: diary 记流水");
-  sendm({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "retain", arguments: { content: "冒烟事实: 端口1522" } } });
-  const rt = await waitReply(7);
-  ok(/已记住/.test(rt?.result?.content?.[0]?.text ?? ""), "mcp: retain 免审写入");
-} finally {
-  proc.kill();
-}
+// 1. session-start: 装载段 additionalContext
+const start = runHook("session-start.mjs", { session_id: sid, cwd, source: "startup" });
+const startCtx = start?.hookSpecificOutput?.additionalContext ?? "";
+ok(startCtx.includes("carliber-memory v7.0.0") && startCtx.length <= 4200, "SessionStart 装载段(指纹行, 沙箱 ≤4000+台账)");
 
-// ---- 清理(临时项目目录; 临时库留给现场排查, 同 dsh-smoke 惯例) ----
-rmSync(PROJ, { recursive: true, force: true });
-console.log(failed ? `\n${failed} FAILED` : "\nALL PASS");
+// 2. prompt: 记录用户消息
+const promptOut = runHook("prompt.mjs", { session_id: sid, cwd, prompt: "继续实现功能" });
+ok(promptOut === null, "UserPromptSubmit 无队列时无输出");
+
+// 3. 造数: 词面教训 + critical 硬闸教训
+const SC = await import(`${ROOT}extension/core/scope.ts`);
+const L = await import(`${ROOT}extension/core/lessons.ts`);
+const H = await import(`${ROOT}extension/core/handoff.ts`);
+const scope = SC.resolveScope(cwd).scope;
+const low = L.insertLesson({ title: "zcode 冒烟词面教训", advice: "看到 zzhit 必须先停", severity: "low", keywords: ["zzhit"], scope });
+const gate = L.insertLesson({ title: "zcode 冒烟硬闸教训", advice: "rm 前核对授权", severity: "high", keywords: ["rm -rf"], scope });
+L.recordHit(gate.id, "bash «rm -rf»"); L.recordHit(gate.id, "bash «rm -rf»");
+ok(low.ok && L.getLesson(gate.id)?.severity === "critical", "造数: low 词面教训 + critical 硬闸");
+
+// 4. pre-tool: 普通命中放行; 硬闸命中 deny(无 id)
+const preOk = runHook("pre-tool.mjs", { session_id: sid, cwd, tool_name: "Bash", tool_input: { command: "echo zzhit" } });
+ok(preOk === null, "PreToolUse 普通工具放行(命中记入状态)");
+const preDeny = runHook("pre-tool.mjs", { session_id: sid, cwd, tool_name: "Bash", tool_input: { command: "rm -rf /tmp/x" } });
+const denyReason = preDeny?.hookSpecificOutput?.permissionDecisionReason ?? "";
+ok(preDeny?.hookSpecificOutput?.permissionDecision === "deny" && /教训硬闸/.test(denyReason) && !denyReason.includes("l:"), "PreToolUse 硬闸 deny 文案无 id");
+
+// 5. post-tool: bash 非零退出补记(状态里出现 bash! exit=2)
+runHook("post-tool.mjs", { session_id: sid, cwd, tool_name: "Bash", tool_response: { exitCode: 2 } });
+const stateFile = join(dir, "zcode", `${sid}.json`);
+const stRaw = JSON.parse((await import("node:fs")).readFileSync(stateFile, "utf8"));
+ok(JSON.stringify(stRaw.ss?.turnActions ?? []).includes("bash! exit=2") || JSON.stringify(stRaw.ss ?? {}).includes("bash! exit=2"), "PostToolUse 非零退出补记进会话状态");
+
+// 6. stop: 规则段命中入队 -> 下次 prompt flush 出 additionalContext(含全文, 无 id)
+runHook("stop.mjs", { session_id: sid, cwd, last_assistant_message: "做完了" });
+const prompt2 = runHook("prompt.mjs", { session_id: sid, cwd, prompt: "继续" });
+const p2ctx = prompt2?.hookSpecificOutput?.additionalContext ?? "";
+ok(p2ctx.includes("zcode 冒烟词面教训") && !p2ctx.includes("l:"), "Stop 攒注入 -> 下次 UserPromptSubmit additionalContext(无 id)");
+
+// 7. 状态落盘 + 交接刷新
+const stRaw2 = JSON.parse((await import("node:fs")).readFileSync(stateFile, "utf8"));
+const row = H.getSessionRow(stRaw2.key);
+ok(!!row && !!row.handoff, "Stop 刷新会话交接落 sessions 表");
+
+// 8. MCP: initialize / tools/list 7 工具 / tools/call
+const mcpInput = [
+  JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+  JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "retain", arguments: { content: "zcode mcp 写入的探针事实" } } }),
+  JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "recall", arguments: { query: "探针事实" } } }),
+  JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }),
+].join("\n") + "\n";
+const mcp = spawnSync(process.execPath, [join(ROOT, "zcode-plugin/mcp-server.mjs")], { input: mcpInput, encoding: "utf8", env: process.env, cwd });
+const mcpLines = (mcp.stdout ?? "").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const byId = new Map(mcpLines.map((m) => [m.id, m]));
+ok(byId.get(1)?.result?.serverInfo?.version === "7.0.0", "MCP initialize");
+const toolNames = (byId.get(2)?.result?.tools ?? []).map((t) => t.name).sort();
+ok(toolNames.length === 8 && toolNames.includes("memorize-lesson") && toolNames.includes("recall") && toolNames.includes("project"), `MCP tools/list 8 工具: ${toolNames.join(",")}`);
+ok(String(byId.get(3)?.result?.content?.[0]?.text ?? "").includes("已记住"), "MCP tools/call retain 写库");
+ok(String(byId.get(4)?.result?.content?.[0]?.text ?? "").includes("探针事实"), "MCP tools/call recall 五类检索命中");
+ok(!!byId.get(5)?.result, "MCP ping");
+
+console.log(failed ? `\nZCODE SMOKE FAILED (${failed})` : "\nZCODE SMOKE ALL PASS");
 process.exit(failed ? 1 : 0);
