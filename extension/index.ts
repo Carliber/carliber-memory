@@ -358,6 +358,7 @@ export default function (pi: ExtensionAPI) {
             display: true, details: {},
           });
         } catch { /* 忽略 */ }
+        st.correctionThisRun = false; // 发一次即清, 防同 run 每 turn 重复注入/重复记 failure
       }
     }
     if (actions.length) {
