@@ -3,3 +3,4 @@
 .tmp-state/
 .tmp-ts-probe/
 .zcode/
+node_modules/
