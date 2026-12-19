@@ -224,7 +224,8 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
       return { rows: [row], owner: [t.id] };
     }
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
-    return { rows: [], owner: [] };
+    // 空态一行「无任务 0/0 无步骤」(仿任务摘要行格式), 点击可开面板看全部(命中判定 panelClick min 态 y=0 → restore)
+    return { rows: [content([seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
   }
   const contentRows = L.rows.length - 2;
   const viewport = Math.max(1, maxRows - 2);
