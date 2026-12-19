@@ -345,9 +345,9 @@ t("taskUnregistered: 空工具名集 → null", T.taskUnregisteredMessage([], fa
 
 // ---- 会话当前项目 + 排序上下文(当前项目是会话变量, 不读 cwd) ----
 const pidSort = SC.upsertProject("sort-proj", { paths: ["/tmp/work/sort-proj"] });
-SC.upsertProject("sort-other", { paths: ["/tmp/work/sort-other"] });
-const kS = { key: "kSort", cwd: "/tmp/work/sort-proj/sub" };   // cwd 在 sort-proj 下, 但当前项目不从 cwd 推
-t("sessionProject: 会话没有进行中任务 → null(无项目), 即使 cwd 在项目目录下", T.sessionProject("kSort") === null);
+const pidOther = SC.upsertProject("sort-other", { paths: ["/tmp/work/sort-other"] });
+const kS = { key: "kSort", cwd: "/tmp/work/sort-proj/sub" };   // cwd 在 sort-proj 下; 新口径: 回落链会用到 cwd, 但会话历史优先
+t("sessionProject: 全新会话无历史+不传 cwd → null; 传 cwd → 回落 cwd 归类(没任务也挂项目)", T.sessionProject("kFresh1") === null && T.sessionProject("kFresh2", undefined, "/tmp/work/sort-other") === pidOther, `${T.sessionProject("kFresh1")}/${T.sessionProject("kFresh2", undefined, "/tmp/work/sort-other")}`);
 T.executeTaskAction({ action: "add", title: "排序-当前项目排队", when: "later", project: "sort-proj" }, kS);
 T.executeTaskAction({ action: "add", title: "排序-其他项目进行中", when: "now", project: "sort-other" }, { key: "kOther", cwd: "/tmp/x" });
 T.executeTaskAction({ action: "add", title: "排序-无项目排队", when: "later" }, kS);
@@ -360,7 +360,7 @@ const oi = (title: string) => ordered.indexOf(title);
 t("listTasks 排序: 本会话进行中置顶 → 当前项目任务 → 其他项目 → 无项目", oi("排序-本会话进行中") === 0 && oi("排序-当前项目排队") < oi("排序-其他项目进行中") && oi("排序-其他项目进行中") < oi("排序-无项目排队"), JSON.stringify(ordered.filter((x) => x.startsWith("排序-"))));
 t("listTasks 传 key 且不传 projectId: 仅本会话置顶, 无当前项目优先", (() => { const rows = T.listTasks(undefined, false, { key: "kSort" }).map((x) => x.title); return rows[0] === "排序-本会话进行中" && rows.indexOf("排序-其他项目进行中") < rows.indexOf("排序-当前项目排队"); })());
 T.executeTaskAction({ action: "suspend", id: mineId }, kS);
-t("suspend 后本会话无进行中 → 当前项目回到 null", T.sessionProject("kSort") === null);
+t("suspend 后本会话无进行中 → 身份保留: 回落本会话最近任务(排队)的项目, 不回 null(没任务也要挂项目)", T.sessionProject("kSort") === pidSort);
 
 // ---- 接手标识 owner_pid: 死进程任务自动回待接手(进度保留) ----
 const kPid = "kPid"; const pidX = 4321; const pidY = 8765;

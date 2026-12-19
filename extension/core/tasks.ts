@@ -10,6 +10,7 @@ export interface Step { text: string; done: boolean }
 export interface Task {
   id: number; recId: string; projectId: number | null; title: string; goal: string | null;
   steps: Step[]; status: string; priority: number; sessionKeys: string[]; ownerPid: number | null;
+  creatorKey: string | null;   // 创建会话(排队任务 session_keys 为空, 创建会话身份靠它; 会话项目回落链用)
   created_at: string; updated_at: string | null; done_at: string | null;
 }
 
@@ -21,6 +22,7 @@ export function recToTask(r: Rec): Task {
     title: r.title, goal: r.body ?? null,
     steps: Array.isArray(d.steps) ? d.steps.map((s: any) => ({ text: String(s?.text ?? ""), done: !!s?.done })) : [],
     status: r.status, priority: Number(d.priority ?? 1),
+    creatorKey: d.creator_key == null ? null : String(d.creator_key),
     sessionKeys: Array.isArray(d.session_keys) ? d.session_keys.map(String) : [],
     ownerPid: d.owner_pid == null ? null : Number(d.owner_pid),
     created_at: r.created_at, updated_at: r.updated_at, done_at: d.done_at ?? null,
@@ -49,10 +51,29 @@ function setOwner(recId: string, ctx: TaskCtx, extraData: Record<string, unknown
   }, { type: "record.status", actor: "agent" });
 }
 
-/** 会话的当前项目: 本会话接手的进行中任务的项目; 无进行中 → null(无项目)。是会话级变量, 与 cwd 无关 */
-export function sessionProject(key: string, pid?: number): number | null {
-  const mine = sessionCurrentTasks(key, pid).find((t) => t.status === "active");
-  return mine?.projectId ?? null;
+/**
+ * 会话的当前项目(2026-12-20 用户指令「没任务也要挂项目」): 有进行中任务 → 任务项目;
+ * 归档/无任务不丢身份, 回落链: 本会话最近任务(任意状态, 含归档)的项目 → 本会话最近日记的项目 → cwd 归类(传 cwd 时)。
+ * 是压缩后主线锾点之一: 身份丢失则压缩后只剩 cwd 误导方向。
+ */
+export function sessionProject(key: string, pid?: number, cwd?: string): number | null {
+  const active = sessionCurrentTasks(key, pid).find((t) => t.status === "active");
+  if (active?.projectId != null) return active.projectId;
+  // 回落 1: 本会话最近的任务(接手或创建, 任意状态, 含归档)的项目——任务干完, 项目身份仍在; 从最近往回找第一条有项目的(无项目任务不抹身份)
+  const mineTasks = listRecs("task").map(recToTask)
+    .filter((t) => t.sessionKeys.includes(key) || t.creatorKey === key);
+  for (let i = mineTasks.length - 1; i >= 0; i--) {
+    if (mineTasks[i].projectId != null) return mineTasks[i].projectId;
+  }
+  // 回落 2: 本会话最近的日记的项目
+  const diaries = listRecs("diary").map((r) => (r.data ?? {}) as { session_key?: string; project_id?: number | null });
+  for (let i = diaries.length - 1; i >= 0; i--) {
+    const d = diaries[i];
+    if (d.session_key === key && d.project_id != null) return Number(d.project_id);
+  }
+  // 回落 3: cwd 归类(无任何会话历史时的新会话)
+  if (cwd != null) { try { return resolveScope(cwd).projectId; } catch { return null; } }
+  return null;
 }
 
 /** 进程存活探测: process.kill(pid, 0) 抛 ESRCH=进程不存在; EPERM=存在(别用户进程) */
@@ -232,7 +253,8 @@ export function executeTaskAction(p: TaskParams, ctx: TaskCtx): string {
       body: p.goal?.trim() || null,
       data: {
         project_id: pid, goal: p.goal?.trim() || null, steps, priority: pri,
-        session_keys: p.when === "now" ? [ctx.key] : [], owner_pid: p.when === "now" ? (ctx.pid ?? null) : null, done_at: null,
+        session_keys: p.when === "now" ? [ctx.key] : [], owner_pid: p.when === "now" ? (ctx.pid ?? null) : null,
+        creator_key: ctx.key, done_at: null,
         ...(ctx.writerModel ? { writer_model: ctx.writerModel } : {}),
       },
       counters: {}, actor: "agent",

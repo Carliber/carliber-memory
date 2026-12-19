@@ -285,9 +285,9 @@ export default function (pi: ExtensionAPI) {
     } catch { /* widget 失败不阻断 */ }
   };
 
-  /** 任务动作后同步会话当前项目(本会话进行中任务的项目; 无进行中 → null) */
+  /** 任务动作后同步会话当前项目(回落链在 core/tasks.ts sessionProject: 任务历史→日记→cwd; 任务归档不丢身份) */
   const syncSessionProject = (): void => {
-    if (state) state.projectId = sessionProject(state.sessionKey, process.pid);
+    if (state) state.projectId = sessionProject(state.sessionKey, process.pid, state.cwd);
   };
 
   const refreshTaskUi = (c: PiCtx | undefined): void => {
@@ -399,6 +399,7 @@ export default function (pi: ExtensionAPI) {
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
+    syncSessionProject();   // 会话项目身份开局即定(回落链: 任务历史→日记→cwd; 没任务也挂项目)
     try { c.ui?.setWidget?.("carliber-dock", undefined); } catch { /* 已被宿主 resetExtensionUI 清除 */ }
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear(); unregRemindCount = 0;
     autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";
