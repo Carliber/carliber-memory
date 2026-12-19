@@ -258,6 +258,43 @@ t("F5.2: project add 允许中文名", (() => {
   return r.includes("已注册项目") && !!SC.findProjectByName("中文项目名");
 })());
 
+// ===== T16 会话身份隔离: sessions.pid + sessionAlive 三信号 + 衔接/结账/预取边界 =====
+const kSelfPid = "t16-self-pid"; const kParentPid = "t16-parent-pid"; const kDeadPid = "t16-dead-pid";
+H.ensureSession(kSelfPid, "/tmp/v7/hmisService", process.pid);
+t("T16: ensureSession 带 pid 写入 sessions.pid", Number(H.getSessionRow(kSelfPid)?.pid) === process.pid);
+H.ensureSession(kSelfPid, "/tmp/v7/hmisService");
+t("T16: ensureSession 不带 pid 不碰旧值(保留)", Number(H.getSessionRow(kSelfPid)?.pid) === process.pid);
+H.ensureSession(kParentPid, "/tmp/v7/hmisService", process.ppid);   // 父进程=另一个活进程
+H.ensureSession(kDeadPid, "/tmp/v7/hmisService", 999999);           // 死 pid + 沙箱无 jsonl
+t("T16: sessionAlive selfKey 命中 → 活", H.sessionAlive(kSelfPid, kSelfPid));
+t("T16: sessionAlive row.pid=本进程 → 活", H.sessionAlive(kSelfPid, "t16-caller"));
+t("T16: sessionAlive 另一活进程(父 pid) → 活", H.sessionAlive(kParentPid, "t16-caller"));
+t("T16: sessionAlive 死 pid+无 jsonl → 死", !H.sessionAlive(kDeadPid, "t16-caller"));
+// 衔接: 活会话即使 ended_at 被误写(误结账窗口)也不拉; 真死会话才进
+const t16now = B.now();
+B.getDb().prepare("UPDATE sessions SET ended_at = ?, handoff = ?, started_at = ? WHERE session_key = ?").run(t16now, JSON.stringify({ goal: "活会话的衔接内容 t16AliveProbe" }), B.localTime(new Date(Date.now() - 10 * 60 * 1000)), kSelfPid);
+B.getDb().prepare("UPDATE sessions SET ended_at = ?, handoff = ?, started_at = ? WHERE session_key = ?").run(t16now, JSON.stringify({ goal: "死会话的衔接内容 t16DeadProbe" }), B.localTime(new Date(Date.now() - 10 * 60 * 1000)), kDeadPid);
+const t16lines = H.recentHandoffs("/tmp/v7/hmisService", "t16-caller").text;
+t("T16: recentHandoffs 活 pid 会话(误结账)不进衔接", !t16lines.includes("t16AliveProbe"), t16lines);
+t("T16: recentHandoffs 真死会话进衔接", t16lines.includes("t16DeadProbe"), t16lines);
+// backfillStale: 活会话不结账(ended 被活分支清回/保持), 死会话被结账
+B.getDb().prepare("UPDATE sessions SET ended_at = NULL WHERE session_key = ?").run(kSelfPid);
+await H.backfillStale("t16-caller");
+const rowSelf = H.getSessionRow(kSelfPid); const rowDead = H.getSessionRow(kDeadPid);
+t("T16: backfillStale 活 pid 会话不结账(ended 保持 NULL)", rowSelf?.ended_at == null, JSON.stringify(rowSelf?.ended_at));
+t("T16: backfillStale 死会话被结账(ended 写入)", rowDead?.ended_at != null, JSON.stringify(rowDead?.ended_at));
+// 预取边界: 只搜本会话+真死会话的对话; 活会话(别的进程在跑)的用户指令不注入(修互串)
+const kPfDead = "t16-pf-dead"; const kPfAlive = "t16-pf-alive"; const kPfSelf = "t16-pf-self";
+H.ensureSession(kPfDead, "/tmp/v7/hmisService", 999999);
+B.getDb().prepare("UPDATE sessions SET ended_at = ? WHERE session_key = ?").run(t16now, kPfDead);
+H.ensureSession(kPfAlive, "/tmp/v7/hmisService", process.pid);
+H.ensureSession(kPfSelf, "/tmp/v7/hmisService", 999998);
+M.ingestLiveMessage(kPfDead, { role: "user", text: "死会话的 t16PrefetchProbe 对话" });
+M.ingestLiveMessage(kPfAlive, { role: "user", text: "活会话的 t16PrefetchProbe 对话" });
+M.ingestLiveMessage(kPfSelf, { role: "user", text: "本会话的 t16PrefetchProbe 对话" });
+const pfT16 = PF.buildPrefetch("t16PrefetchProbe", { scope: "none", sessionKey: kPfSelf });
+t("T16: 预取含本会话+死会话对话, 活会话不注入", (pfT16 ?? "").includes("死会话的") && (pfT16 ?? "").includes("本会话的") && !(pfT16 ?? "").includes("活会话的"), JSON.stringify(pfT16));
+
 console.log(`\nv7: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
 console.log("ALL PASS");

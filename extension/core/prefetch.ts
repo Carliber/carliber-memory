@@ -9,6 +9,7 @@ import { listRecs } from "./store.ts";
 import { recToLesson } from "./lessons.ts";
 import { listProjects } from "./scope.ts";
 import { searchMessagesRanked } from "./messages.ts";
+import { sessionAlive } from "./handoff.ts";
 import { localDate } from "./base.ts";
 
 export const PREFETCH_BUDGET = 600;
@@ -49,7 +50,7 @@ function countHits(terms: string[], text: string): number {
   return n;
 }
 
-export function buildPrefetch(query: string, opts: { scope: string }): string | null {
+export function buildPrefetch(query: string, opts: { scope: string; sessionKey?: string }): string | null {
   const q = String(query ?? "").trim();
   if (q.length < 4) return null;
   if (CHITCHAT_RE.test(q) || IMPERATIVE_RE.test(q)) return null;
@@ -100,9 +101,11 @@ export function buildPrefetch(query: string, opts: { scope: string }): string | 
   }
 
   // 5) 对话原文(messages_fts): 用已抽 terms 做 OR 召回+排序(中文长句整句做 FTS 短语几乎不命中)
+  // 会话边界: 只搜本会话 + 真死会话的对话——活会话(别的进程还在跑)的用户指令不得被预取注入(修互串)
   try {
-    for (const m of searchMessagesRanked(terms.slice(0, 12), 3)) {
+    for (const m of searchMessagesRanked(terms.slice(0, 12), 6)) {
       if (!m.text) continue;
+      if (opts.sessionKey != null && m.session_key !== opts.sessionKey && sessionAlive(m.session_key, opts.sessionKey)) continue;
       cands.push({ score: countHits(terms, m.text) + 1, line: `[对话 ${m.local_date}${m.model ? ` ${m.model}` : ""}] ${m.role === "user" ? "用户" : "助手"}: ${m.text.replace(/\s+/g, " ").slice(0, 90)}` });
     }
   } catch { /* FTS 不可用不阻断 */ }

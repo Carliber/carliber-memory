@@ -57,10 +57,24 @@ export function getSessionRow(key: string): SessionRow | undefined {
   return getDb().prepare("SELECT * FROM sessions WHERE session_key = ?").get(key) as unknown as SessionRow | undefined;
 }
 
-export function ensureSession(key: string, cwd: string): void {
+export function ensureSession(key: string, cwd: string, pid?: number): void {
   const { projectId } = resolveScope(cwd);
-  getDb().prepare("INSERT OR IGNORE INTO sessions(session_key, cwd, project_id, started_at, dirty, material) VALUES (?,?,?,?,1,'{}')").run(key, cwd, projectId, now());
-  getDb().prepare("UPDATE sessions SET cwd = ?, project_id = COALESCE(?, project_id) WHERE session_key = ?").run(cwd, projectId, key);
+  getDb().prepare("INSERT OR IGNORE INTO sessions(session_key, cwd, project_id, started_at, dirty, material, pid) VALUES (?,?,?,?,1,'{}',?)").run(key, cwd, projectId, now(), pid ?? null);
+  // pid 传参时覆盖(COALESCE): pi -r resume 后新进程接管同 key, 立刻刷掉旧死 pid; 不带 pid 的调用(recordMaterial 等)保留旧值不碰它
+  getDb().prepare("UPDATE sessions SET cwd = ?, project_id = COALESCE(?, project_id), pid = COALESCE(?, pid) WHERE session_key = ?").run(cwd, projectId, pid ?? null, key);
+}
+
+/** 三信号判活: key==本会话 / pid 探测(EPERM=活 ESRCH=死) / pid 空或死时: 已结账=死, 未结账且 jsonl 30min 更新=活(暂停中)。身份永远是 session_key, pid 不做身份防复用 */
+export function sessionAlive(key: string, selfKey?: string): boolean {
+  if (selfKey != null && key === selfKey) return true;
+  const row = getDb().prepare("SELECT pid, cwd, ended_at FROM sessions WHERE session_key = ?").get(key) as { pid: number | null; cwd: string | null; ended_at: string | null } | undefined;
+  if (!row) return false;
+  if (row.pid != null && Number.isFinite(Number(row.pid))) {
+    if (row.pid === process.pid) return true;
+    try { process.kill(Number(row.pid), 0); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === "EPERM") return true; }
+  }
+  if (row.ended_at != null) return false;   // pid 空/死且已结账 → 真死(可进衔接); jsonl 兕底只保护未结账的暂停会话
+  try { return Date.now() - statSync(sessionJsonlPath(row.cwd ?? "", key)).mtimeMs < SESSION_ALIVE_MS; } catch { return false; }
 }
 
 /** 素材变更(纯函数, 重放幂等): 脱敏丢弃可观测; 同末条不重推(重试/连发幂等) */
@@ -270,7 +284,7 @@ function formatLine(r: { started_at: string; ended_at: string | null; handoff: s
   return `- ${span} ${parts.join(" ｜ ")}`;
 }
 
-/** 同 cwd 最近 n 个已结束会话的衔接行(冒烟会话 <2min 过滤; 所有宿主同权, 不按 key 前缀排除) */
+/** 同 cwd 最近 n 个**真死**会话的衔接行(冒烟 <2min 过滤; sessionAlive 三信号判活——pid 活着的会话即使被误结账也不拉, 修活会话互串) */
 export function recentHandoffs(cwd: string, excludeKey: string | null, n = 3): { text: string; missing: string[] } {
   const rows = getDb().prepare(
     "SELECT session_key k, started_at, ended_at, handoff, summary FROM sessions WHERE session_key != ? AND cwd = ? AND ended_at IS NOT NULL ORDER BY started_at DESC LIMIT ?",
@@ -279,6 +293,7 @@ export function recentHandoffs(cwd: string, excludeKey: string | null, n = 3): {
   const missing: string[] = [];
   for (const r of rows) {
     if (lines.length >= n) break;
+    if (sessionAlive(r.k, excludeKey ?? undefined)) continue;   // 活会话不进别的会话的注入
     const dur = r.ended_at ? Date.parse(r.ended_at) - Date.parse(r.started_at) : Number.POSITIVE_INFINITY;
     if (dur < SMOKE_SESSION_MS) continue;
     if (!r.handoff) { missing.push(r.k); continue; }
@@ -299,6 +314,7 @@ export function recentProjectCrossCwd(cwd: string, scope: string, excludeKey: st
   for (const r of rows) {
     const dur = r.ended_at ? Date.parse(r.ended_at) - Date.parse(r.started_at) : Number.POSITIVE_INFINITY;
     if (dur < SMOKE_SESSION_MS) continue;
+    if (sessionAlive(r.k, excludeKey ?? undefined)) continue;   // 活会话不进别的会话的注入
     if (!r.handoff) continue;
     const line = formatLine({ started_at: r.started_at, ended_at: r.ended_at, handoff: r.handoff }, r.k);
     if (line) return `[同项目跨目录最近会话]\n${line}`;
@@ -358,9 +374,7 @@ export async function backfillStale(excludeKey: string): Promise<number> {
   let n = 0;
   for (const r of rows) {
     try {
-      let age: number | null = null;
-      try { age = Date.now() - statSync(sessionJsonlPath(r.cwd ?? "", r.k)).mtimeMs; } catch { age = null; }
-      if (age != null && age < SESSION_ALIVE_MS) { await settleSession(r.k, r.cwd ?? "", { final: false }); continue; }
+      if (sessionAlive(r.k, excludeKey)) { await settleSession(r.k, r.cwd ?? "", { final: false }); continue; }   // 活会话(pid/自己/jsonl 三信号): 只刷新交接, 不结账——修「闲着的活会话被误判死拉进别人注入」
       await settleSession(r.k, r.cwd ?? "", { final: true });
       n++;
     } catch { /* 下次再试 */ }

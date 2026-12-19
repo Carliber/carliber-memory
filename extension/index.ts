@@ -395,7 +395,7 @@ export default function (pi: ExtensionAPI) {
     sessionStartMs = Date.now();
     currentModel = c.model?.id;
     try { reclaimDeadOwners({ key, pid: process.pid }); } catch { /* 回收失败不阻断 */ }
-    try { ensureSession(key, cwd); } catch { /* 开账失败不阻断 */ }
+    try { ensureSession(key, cwd, process.pid); } catch { /* 开账失败不阻断 */ }
     setupFooter(c);
     refreshStatus(c);
     refreshTaskUi(c);
@@ -467,7 +467,7 @@ export default function (pi: ExtensionAPI) {
       try { recordMaterial(st.sessionKey, st.cwd, { userMsg: e.prompt }); } catch { /* 素材失败不阻断 */ }
       // v7 自动预取: 用户消息 → 关键词 → [记忆预取] 段(≤600)
       try {
-        const pf = buildPrefetch(e.prompt, { scope: st.scope });
+        const pf = buildPrefetch(e.prompt, { scope: st.scope, sessionKey: st.sessionKey });
         if (pf && e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-prefetch"] = pf;
       } catch (err) { try { logAction(st.scope, "load_fail", `预取失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     }

@@ -63,6 +63,8 @@ function migrate(db: DatabaseSync): void {
   const scols = db.prepare("PRAGMA table_info(sessions)").all() as unknown as Array<{ name: string }>;
   if (!scols.some((c) => c.name === "model_mix")) db.exec("ALTER TABLE sessions ADD COLUMN model_mix TEXT");
   if (!scols.some((c) => c.name === "last_model")) db.exec("ALTER TABLE sessions ADD COLUMN last_model TEXT");
+  // v7.2 会话身份隔离: pid 只做死活探测(防复用, 身份一律用 session_key=pi 会话 jsonl 文件名)
+  if (!scols.some((c) => c.name === "pid")) db.exec("ALTER TABLE sessions ADD COLUMN pid INTEGER");
   // v7 messages 单表 + FTS5 trigram(中文 ≥3 字走 FTS, 2 字回退 LIKE)
   db.exec(`CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT, session_key TEXT NOT NULL, seq INTEGER NOT NULL,
