@@ -205,8 +205,9 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
   const L = layout(st, w, o);
   if (!L.rows.length) {
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
-    // 无任务(dock 与对话框同口径): 一行「无任务 0/0 无步骤」占位(空态显式显示, 不消失); dock 空态行点击可开面板(panelClick 空库特判)
-    return { rows: [content([seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
+    // 无任务(dock 与对话框同口径): 一行「[当前项目] 无任务 0/0 无步骤」占位(空态显式显示, 不消失; 当前项目常驻输入框上方)
+    const proj = o.projectId != null ? [seg(`[${projectSlugOf(o.projectId)}] `, "accent")] : [];
+    return { rows: [content([...proj, seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
   }
   // dock 恒一行(输入栏上方): 本会话接手的进行中任务摘要; 无进行中 → 0 行消失(输入栏上方干净, 面板里写「无任务」)。点击一行开居中面板。对话框无最小化。
   if (place === "dock" && st.min) {
@@ -223,8 +224,9 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
       return { rows: [row], owner: [t.id] };
     }
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
-    // 空态一行「无任务 0/0 无步骤」(仿任务摘要行格式), 点击可开面板看全部(命中判定 panelClick min 态 y=0 → restore)
-    return { rows: [content([seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
+    // 空态一行「[当前项目] 无任务 0/0 无步骤」(仿任务摘要行格式, 当前项目常驻), 点击可开面板看全部(命中判定 panelClick min 态 y=0 → restore)
+    const proj = o.projectId != null ? [seg(`[${projectSlugOf(o.projectId)}] `, "accent")] : [];
+    return { rows: [content([...proj, seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
   }
   const contentRows = L.rows.length - 2;
   const viewport = Math.max(1, maxRows - 2);
