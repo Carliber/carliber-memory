@@ -27,7 +27,7 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, type TaskSnap } from "./core/tasks.ts";
+import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, taskUnregisteredMessage, type TaskSnap } from "./core/tasks.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
@@ -57,6 +57,9 @@ let panelOpen = false;
 // 任务未收口提醒: run 开始时的任务快照 + 本 run 工具调用数 + 已提醒过的任务(每任务每会话一次)
 let runStartSnap: TaskSnap[] | undefined;
 let runToolCalls = 0;
+// 强制任务注册: 本 run 用过的工具名(判定写/执行类) + 本会话已提醒次数(封顶 3)
+let runToolNames = new Set<string>();
+let unregRemindCount = 0;
 const remindedTasks = new Set<number>();
 // 终端行数: 由 dock 的 visible(tw, th) 回调每帧更新(宿主每个渲染周期都调); 40 = 未知时的常见值
 let termRows = 40;
@@ -395,7 +398,7 @@ export default function (pi: ExtensionAPI) {
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
     try { c.ui?.setWidget?.("carliber-dock", undefined); } catch { /* 已被宿主 resetExtensionUI 清除 */ }
-    panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear();
+    panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear(); unregRemindCount = 0;
     autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";
     thinkLangRemind = false;
     pendingCompact = false;
@@ -507,6 +510,7 @@ export default function (pi: ExtensionAPI) {
     st.runSegments = 0;
     runStartSnap = sessionTaskSnap(st.sessionKey, process.pid);
     runToolCalls = 0;
+    runToolNames = new Set();
     let res: OpenSectionResult | null = null;
     try {
       res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd, pid: process.pid });
@@ -583,6 +587,7 @@ export default function (pi: ExtensionAPI) {
     if (!state) return;
     const st = state;
     runToolCalls++;
+    runToolNames.add(e.toolName);
     const r = observeToolStart(st, e.toolName, e.args ?? {});
     if (r.artifact) { try { recordMaterial(st.sessionKey, st.cwd, { artifact: r.artifact }); } catch { /* 忽略 */ } }
   });
@@ -674,6 +679,12 @@ export default function (pi: ExtensionAPI) {
     // 任务未收口提醒(判定在 core/tasks.ts): 本 run 用了工具但本会话进行中任务原样未动 → 注入一次
     const stale = taskStaleMessage(runStartSnap, sessionTaskSnap(st.sessionKey, process.pid), runToolCalls, remindedTasks);
     if (stale) { try { pi.sendMessage({ customType: "carliber-memory", content: stale, display: true, details: {} }); } catch { /* 忽略 */ } }
+    // 强制任务注册(2026-12-20 用户指令): 本 run 用了写/执行类工具(非问答)且本会话无进行中任务 → 注入提醒(封顶 3 次)
+    const unreg = taskUnregisteredMessage(runToolNames, sessionTaskSnap(st.sessionKey, process.pid).length > 0, unregRemindCount);
+    if (unreg) {
+      unregRemindCount++;
+      try { pi.sendMessage({ customType: "carliber-memory", content: unreg, display: true, details: {} }); } catch { /* 忽略 */ }
+    }
     if (Date.now() - lastHandoffAt > HANDOFF_IDLE_MS) {
       lastHandoffAt = Date.now();
       void settleSession(st.sessionKey, st.cwd, { final: false }).catch(() => { /* 下次 */ });
@@ -695,7 +706,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "task",
     label: "Task Ledger",
-    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序); 一个会话同时只进行 1 个(add when=now/continue 被拒时, 先 suspend 或 done 当前任务)。列表排序: 本会话进行中置顶 → 当前项目 → 其他项目 → 无项目。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal,priority) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。强制: 动手干活前必须先 add 注册(非问答类工作必须挂任务; 临时/无归属任务不传 project, 无项目任务合法)。每项目进行中最多 1 个, 其余排队(按 priority 降序); 一个会话同时只进行 1 个(add when=now/continue 被拒时, 先 suspend 或 done 当前任务)。列表排序: 本会话进行中置顶 → 当前项目 → 其他项目 → 无项目。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal,priority) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
     parameters: Type.Object({
       action: StringEnum(["add", "continue", "step", "suspend", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),

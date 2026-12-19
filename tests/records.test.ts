@@ -335,6 +335,14 @@ T.executeTaskAction({ action: "done", id: snapId }, snapCtx);
 t("taskStaleMessage: 任务已归档(after 里没了) → 不提醒", T.taskStaleMessage(s2, T.sessionTaskSnap("kSnap"), 3, new Set()) === null);
 t("taskStaleMessage: 会话没接手任务 → 不提醒", T.taskStaleMessage([], [], 3, new Set()) === null && T.taskStaleMessage(undefined, [], 3, new Set()) === null);
 
+// ---- taskUnregisteredMessage: 强制任务注册(非问答=写/执行类工具; 无 active 任务才提醒, 封顶 3 次) ----
+t("taskUnregistered: 写工具+无任务 → 提醒(强制注册/无项目合法)", (() => { const m = T.taskUnregisteredMessage(["read", "edit"], false, 0); return !!m && m.includes("[未注册任务]") && m.includes("task add") && m.includes("无项目任务合法"); })(), T.taskUnregisteredMessage(["read", "edit"], false, 0) ?? "null");
+t("taskUnregistered: 工具名大小写归一(bash/PowerShell 都算)", T.taskUnregisteredMessage(["bash"], false, 0) != null && T.taskUnregisteredMessage(["PowerShell", "Grep"], false, 0) != null);
+t("taskUnregistered: 纯读工具(read/grep) → 不提醒(问答查证不强制)", T.taskUnregisteredMessage(["read", "grep", "find"], false, 0) === null);
+t("taskUnregistered: 有进行中任务 → 不提醒", T.taskUnregisteredMessage(["edit", "write"], true, 0) === null);
+t("taskUnregistered: 提醒满 3 次 → 不再提醒(防刷屏)", T.taskUnregisteredMessage(["edit"], false, 3) === null);
+t("taskUnregistered: 空工具名集 → null", T.taskUnregisteredMessage([], false, 0) === null);
+
 // ---- 会话当前项目 + 排序上下文(当前项目是会话变量, 不读 cwd) ----
 const pidSort = SC.upsertProject("sort-proj", { paths: ["/tmp/work/sort-proj"] });
 SC.upsertProject("sort-other", { paths: ["/tmp/work/sort-other"] });

@@ -18,7 +18,7 @@ const ID = { anyOf: [{ type: "integer" }, { type: "array", items: { type: "integ
 export function registerTools(ctx) {
   ctx.tools.register({
     name: "task",
-    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist。action: add(title,goal,steps,when,project?,priority?) | continue(id) | step(id,stepDone) | update(id,title,goal) | move(id,to) | done(id,learned?,outcome?) | cancel(id 或数组) | list(project?)",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。强制: 动手干活前必须先 add 注册(非问答类工作必须挂任务; 临时/无归属任务不传 project, 无项目任务合法)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist。action: add(title,goal,steps,when,project?,priority?) | continue(id) | step(id,stepDone) | update(id,title,goal) | move(id,to) | done(id,learned?,outcome?) | cancel(id 或数组) | list(project?)",
     parameters: {
       type: "object", additionalProperties: false, required: ["action"],
       properties: {

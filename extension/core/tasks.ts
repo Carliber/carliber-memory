@@ -152,6 +152,25 @@ export function taskStaleMessage(before: TaskSnap[] | undefined, after: TaskSnap
   ].join("\n");
 }
 
+/** 写/执行类工具名(判定「非问答模式」: 纯问答/查证只读不写; 小写匹配, 覆盖 pi 与常见宿主命名) */
+const UNREG_WRITE_TOOLS = new Set(["edit", "write", "multiedit", "multi_edit", "apply_patch", "applypatch", "bash", "shell", "powershell", "execute_command", "run_terminal_command"]);
+/**
+ * run 结束判定(强制任务注册, 2026-12-20 用户指令): 本 run 用过写/执行类工具(=动手工作, 非问答)
+ * 且本会话无进行中任务 → 返回强制注册提醒; hasActive=true、没用写工具或提醒满 3 次(防刷屏) → null。
+ * remindCount 由调用方持有(本会话累计, 含本次), 调用方命中即 +1。
+ */
+export function taskUnregisteredMessage(toolNames: Iterable<string>, hasActive: boolean, remindCount: number): string | null {
+  if (hasActive || remindCount >= 3) return null;
+  for (const n of toolNames) if (UNREG_WRITE_TOOLS.has(String(n).toLowerCase())) {
+    return [
+      "[未注册任务] 本轮动用了写/执行类工具(edit/write/bash 等), 属动手工作(非问答), 但本会话没有进行中任务。",
+      "强制规则: 动手干活前必须先 task add 注册(步骤一次性拆到原子); 临时/无归属任务可不传 project, 无项目任务合法。",
+      "立即 task add(title+steps+when:now) 补注册再继续; 纯查证/回答类工作不受此约束。",
+    ].join("\n");
+  }
+  return null;
+}
+
 /** 会话级限制: 一个会话(同 key 或同 pid)同时只进行 1 个任务; 返回本会话正在进行的任务(排除 excludeId 自己) */
 function sessionActiveTask(key: string, pid: number | undefined, excludeId?: number): Task | undefined {
   return listRecs("task").map(recToTask).find((t) => t.status === "active" && (t.sessionKeys.includes(key) || (pid != null && t.ownerPid === pid)) && t.id !== excludeId);
