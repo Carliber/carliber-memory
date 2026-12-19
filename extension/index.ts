@@ -312,8 +312,8 @@ export default function (pi: ExtensionAPI) {
           const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(data);
           if (!m || m[4] !== "M" || Number(m[1]) !== 0) return undefined;   // 只看左键 press
           const x = Number(m[2]) - 1, y = Number(m[3]) - 1;   // SGR 1-based → 0-based 屏幕坐标
-          const term = tui.terminal as { cols?: number; rows?: number } | undefined;
-          const cols = term?.cols ?? 0, rows = term?.rows ?? 0;
+          const term = tui.terminal as { columns?: number; rows?: number } | undefined;
+          const cols = term?.columns ?? 0, rows = term?.rows ?? 0;
           const w = cacheW > 0 ? cacheW : 0, h = cache?.length ?? 0;
           if (!w || !h || !cols || !rows) return undefined;
           const col = Math.floor((cols - w) / 2), row = Math.max(1, Math.floor((rows - h) / 2));   // anchor center + margin 1 近似
