@@ -341,7 +341,8 @@ export default function (pi: ExtensionAPI) {
               return { handled: true, render: moved };
             }
             if (e.type !== "click" || e.button !== "left") return e.type === "press" && e.button === "left" ? { handled: true, render: false } : undefined;
-            const hit = panelClick(panel, cacheW > 0 ? cacheW : DIALOG_WIDTH, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null, pid: process.pid }, "dlg", e.y);
+            const hit = panelClick(panel, cacheW > 0 ? cacheW : DIALOG_WIDTH, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null, pid: process.pid }, "dlg", e.y, e.x);
+            if (hit === "close") { done(undefined); return { handled: true, render: false }; }
             if (typeof hit === "number") { cache = undefined; tui.requestRender(); return { handled: true, render: true }; }
             return { handled: true, render: false };
           },

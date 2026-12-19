@@ -145,6 +145,8 @@ const s3 = P.newPanelState();
 let r3 = dock(s3).rows.length;
 t("click 越界(y<0 / y>行数) → null", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", -1) === null && P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", r3) === null);
 t("click 顶行(框线) → \"min\"(收起), 不改展开集", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", 0) === "min" && s3.expanded.size === 0);
+t("✕按钮: 对话框顶行右端(x≥w-7) → \"close\", 左端 null; 任务行不受影响(仍返回任务 id)", (() => { const s = P.newPanelState(); const o = { interactive: true as const, key }; return P.panelClick(s, P.DIALOG_WIDTH, o, "dlg", 0, P.DIALOG_WIDTH - 5) === "close" && P.panelClick(s, P.DIALOG_WIDTH, o, "dlg", 0, P.DIALOG_WIDTH - 1) === "close" && P.panelClick(s, P.DIALOG_WIDTH, o, "dlg", 0, 2) === null && typeof P.panelClick(s, P.DIALOG_WIDTH, o, "dlg", 1) === "number"; })());
+t("✕按钮: 顶行含 ✕ 且行宽==DIALOG_WIDTH", (() => { const s = P.newPanelState(); const r = flats(P.panelView(s, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", 100).rows); return r[0].includes("✕") && P.dispWidth(r[0]) === P.DIALOG_WIDTH; })(), (() => { const s = P.newPanelState(); return flats(P.panelView(s, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", 100).rows)[0]; })());
 const dlgBottom = dlg(s3).rows.length - 1;
 t("click dock 底行(/tasks 面板) → \"panel\"", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", r3 - 1) === "panel", `r3=${r3} vp=${s3.scroll.dock.viewport}`);
 t("click 对话框底行 → null(与渲染同宽)", P.panelClick(s3, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", dlgBottom) === null, `y=${dlgBottom} vp=${s3.scroll.dlg.viewport}`);

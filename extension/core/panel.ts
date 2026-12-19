@@ -169,7 +169,7 @@ function layout(st: PanelState, w: number, o: PanelOpts): Layout {
   if (!tasks.length) return { rows: [], owner: [], ids: [], range: new Map() };
   const projName = o.projectId != null ? projectSlugOf(o.projectId) : null;
   const headMid = projName ? [seg(`任务 ${tasks.length}`, "accent"), seg(" · ", "dim"), seg(projName, "accent"), seg(" ", "dim")] : [seg(`任务 ${tasks.length}`, "accent"), seg(" ", "dim")];
-  const rows: Seg[][] = [framed(seg("╭─ ", "dim"), headMid, seg("─╮", "dim"), "─", w)];
+  const rows: Seg[][] = [[...framed(seg("╭─ ", "dim"), headMid, seg("─ ", "dim"), "─", w - 3), seg("✕ ", "muted"), seg("╮", "dim")]];
   const owner: (number | null)[] = [null];
   const ids: number[] = []; const range = new Map<number, [number, number]>();
   let queueNo = 0;
@@ -256,12 +256,13 @@ export function panelScroll(st: PanelState, place: PanelPlace, delta: number): b
   return true;
 }
 
-export type PanelHit = number | "panel" | "min" | "restore" | null;
+export type PanelHit = number | "panel" | "min" | "restore" | "close" | null;
 /**
- * 鼠标点击(视口内行号 y, 0 起; 须渲染过, panelView 已记录视口):
- * 任务行 → 切换展开并返回任务 id; dock 底行 → "panel"; dock 顶行 → "min"; dock 最小化行 → "restore"; 其余 → null
+ * 鼠标点击(视口内行号 y, 0 起; 可选列号 x 用于顶行 ✕ 按钮; 须渲染过, panelView 已记录视口):
+ * 任务行 → 切换展开并返回任务 id; dock 底行 → "panel"; dock 顶行 → "min"; dock 最小化行 → "restore";
+ * 对话框顶行右端 ✕(x ≥ w-7) → "close"; 其余 → null
  */
-export function panelClick(st: PanelState, w: number, o: PanelOpts, place: PanelPlace, y: number): PanelHit {
+export function panelClick(st: PanelState, w: number, o: PanelOpts, place: PanelPlace, y: number, x?: number): PanelHit {
   const L = layout(st, w, o);
   if (!L.rows.length || !Number.isInteger(y) || y < 0) {
     // 全库空: dock 空态占位行 y=0 也开面板(与有任务时的 min 行同交互)
@@ -274,7 +275,11 @@ export function panelClick(st: PanelState, w: number, o: PanelOpts, place: Panel
   const shown = Math.min(viewport, L.rows.length - 2);   // 实际显示的内容行数(内容不足视口时更少)
   if (y > shown + 1) return null;
   if (place === "dock" && y === 0) return "min";
-  if (y === 0) return null;
+  if (y === 0) {
+    // 对话框顶行右端 ✕ 关闭按钮: 点「─ ✕ ╮」区域(约 6 列, 宽容到 7)关面板
+    if (place === "dlg" && x != null && x >= w - 7) return "close";
+    return null;
+  }
   if (y === shown + 1) return o.interactive ? null : "panel";
   const id = L.owner[y + sc.offset] ?? null;
   if (id == null) return null;
