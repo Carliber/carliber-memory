@@ -23,7 +23,7 @@ function modelPresent(): boolean {
   return existsSync(join(homedir(), ".local", "share", "carliber-memory", "models", "bge-reranker-base"));
 }
 
-export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd: string; budget?: number }): OpenSectionResult {
+export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd: string; pid?: number; budget?: number }): OpenSectionResult {
   const resident = listResidentLessons(opts.scope);
   const hand = buildHandoffText({ cwd: opts.cwd, scope: opts.scope, excludeKey: opts.sessionKey });
   const facts = factsBudgeted(opts.scope);
@@ -40,7 +40,7 @@ export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd:
   };
   const res = compile(snapshot, opts.budget ?? 4000);
   if (hand.missing.length) void backfillStale(opts.sessionKey).catch(() => { /* 下次开账再试 */ });
-  const ledger = ledgerText(opts.sessionKey, opts.cwd);
+  const ledger = ledgerText(opts.sessionKey, opts.cwd, opts.pid);
   return { text: res.text, actionIds: res.actionIds, factIds: facts.list.map((f) => f.id), missingKeys: hand.missing, ledger };
 }
 

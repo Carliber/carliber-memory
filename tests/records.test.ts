@@ -354,6 +354,25 @@ t("listTasks 传 key 且不传 projectId: 仅本会话置顶, 无当前项目优
 T.executeTaskAction({ action: "suspend", id: mineId }, kS);
 t("suspend 后本会话无进行中 → 当前项目回到 null", T.sessionProject("kSort") === null);
 
+// ---- 接手标识 owner_pid: 死进程任务自动回待接手(进度保留) ----
+const kPid = "kPid"; const pidX = 4321; const pidY = 8765;
+const pidCtx = (key: string, pid: number) => ({ key, cwd: "/tmp/w/pid", writerModel: "test", pid });
+const mp = T.executeTaskAction({ action: "add", title: "PID任务", steps: ["甲", "乙"], when: "now" }, pidCtx(kPid, pidX));
+const pidId = Number(/T(\d+)/.exec(mp)?.[1]);
+t("add when=now → owner_pid = 接手进程 pid", T.getTask(pidId)!.ownerPid === pidX, mp);
+t("接手判定: 同 pid(key 不同)也算本会话", T.sessionCurrentTasks("kOther", pidX).some((x) => x.id === pidId) && T.sessionCurrentTasks(kPid, 999).some((x) => x.id === pidId));
+const reclaimed = T.reclaimDeadOwners({ key: "kNew", pid: 111, alive: () => false });
+t("reclaimDeadOwners: 死 pid + key 不匹配 → 回 queued, 清 owner_pid, 进度保留, 提示可接手", reclaimed.some((r) => r.id === pidId) && T.getTask(pidId)!.status === "queued" && T.getTask(pidId)!.ownerPid == null && T.getTask(pidId)!.steps.length === 2, JSON.stringify(reclaimed));
+const mc2 = T.executeTaskAction({ action: "continue", id: pidId }, pidCtx("kPid2", pidY));
+t("continue 死进程任务 → 接手并替换 owner_pid", /已接手/.test(mc2) && T.getTask(pidId)!.ownerPid === pidY && T.getTask(pidId)!.status === "active", mc2);
+T.reclaimDeadOwners({ key: "kNew", pid: 111, alive: () => true });
+t("reclaimDeadOwners: 活 pid 不回收", T.getTask(pidId)!.status === "active" && T.getTask(pidId)!.ownerPid === pidY);
+T.reclaimDeadOwners({ key: "kPid2", pid: 111, alive: () => false });
+t("reclaimDeadOwners: pid 死但 key 命中(resume 场景) → 不回收", T.getTask(pidId)!.status === "active");
+const mBusyPid = T.executeTaskAction({ action: "add", title: "同 pid 第二任务", when: "now" }, pidCtx("kPid3", pidY));
+t("会话限制: 同 pid(不同 key)再 when=now 拒绝", /本会话正在进行/.test(mBusyPid), mBusyPid);
+T.executeTaskAction({ action: "done", id: pidId }, pidCtx("kPid2", pidY));
+
 console.log(`\nrecords: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
 console.log("ALL PASS");
