@@ -53,8 +53,9 @@ t("项目 rm: 有任务拒绝", !rm.ok && /任务/.test(rm.error));
 const m0 = T.executeTaskAction({ action: "add", title: "proj-a 任务甲", steps: ["a", "b"], when: "now", project: "proj-a" }, ctxA);
 t("task add: when=now 立即进行中", /立即进行中/.test(m0) && T.listTasks(pidA, false).some((x) => x.title === "proj-a 任务甲" && x.status === "active"));
 T.executeTaskAction({ action: "add", title: "proj-a 任务乙", when: "later", priority: 3, project: "proj-a" }, ctxA);
-const mC = T.executeTaskAction({ action: "add", title: "proj-a 任务丙", when: "now", project: "proj-a" }, ctxA);
-t("task: 同项目再 when=now 顶替原进行中回排队", /原进行中回排队/.test(mC) && T.listTasks(pidA, false).filter((x) => x.status === "active").length === 1);
+const ctxB = { key: "kB", cwd: "/tmp/work/proj-a" };
+const mC = T.executeTaskAction({ action: "add", title: "proj-a 任务丙", when: "now", project: "proj-a" }, ctxB);
+t("task: 同项目别的会话再 when=now 顶替原进行中回排队", /原进行中回排队/.test(mC) && T.listTasks(pidA, false).filter((x) => x.status === "active").length === 1, mC);
 const activeNow = T.listTasks(pidA, false).filter((x) => x.status === "active")[0];
 t("task: 排队按 priority DESC, id ASC", (() => {
   const q = T.listTasks(pidA, false).filter((x) => x.status === "queued");
@@ -70,7 +71,18 @@ t("task step: 本会话未接手拒绝", (() => {
   return /未接手/.test(T.executeTaskAction({ action: "step", id: task.id, stepDone: 1 }, { key: "other", cwd: ctxA.cwd }));
 })());
 const withSteps = T.listTasks(pidA, false).find((x) => x.steps.length > 0)!;
-T.executeTaskAction({ action: "continue", id: withSteps.id }, ctxA);
+// 会话限制: 一个会话同时只进行 1 个任务(本会话 kA 正在进行 丙)
+const mBusy = T.executeTaskAction({ action: "continue", id: withSteps.id }, ctxA);
+t("会话限制: 进行中时 continue 其他任务拒绝并提示 suspend", /本会话正在进行/.test(mBusy) && /suspend/.test(mBusy) && T.getTask(withSteps.id)!.status === "queued", mBusy);
+const mBusyAdd = T.executeTaskAction({ action: "add", title: "会话内第二个 now", when: "now", project: "proj-a" }, ctxA);
+t("会话限制: 进行中时再 add when=now 拒绝且不建任务", /本会话正在进行/.test(mBusyAdd) && !T.listTasks(undefined, true).some((x) => x.title === "会话内第二个 now"), mBusyAdd);
+t("会话限制: 重复 continue 正在进行的同一任务 → 幂等放行", /已接手/.test(T.executeTaskAction({ action: "continue", id: activeNow.id }, ctxA)));
+const mLater = T.executeTaskAction({ action: "add", title: "进行中时排队不受限", when: "later", project: "proj-a" }, ctxA);
+t("会话限制: when=later 不受限", /排队/.test(mLater), mLater);
+T.executeTaskAction({ action: "cancel", id: Number(/T(\d+)/.exec(mLater)?.[1]) }, ctxA);
+const mSus = T.executeTaskAction({ action: "suspend", id: activeNow.id }, ctxA);
+t("task suspend: 挂起回排队并解除接手", /已挂起/.test(mSus) && T.getTask(activeNow.id)!.status === "queued" && T.getTask(activeNow.id)!.sessionKeys.length === 0, mSus);
+t("会话限制: suspend 后可接手下一个任务", /已接手/.test(T.executeTaskAction({ action: "continue", id: withSteps.id }, ctxA)) && T.getTask(withSteps.id)!.status === "active");
 T.executeTaskAction({ action: "step", id: withSteps.id, stepDone: 1 }, ctxA);
 t("task step: 划步进度", T.getTask(withSteps.id)!.steps.filter((s) => s.done).length === 1);
 // widget/footer(pi 固定位置): 分组任务条 + 全库计数
@@ -97,6 +109,12 @@ t("task done: learned -> fact(项目 scope)", F.activeFacts(`p:${pidA}`).some((f
 const t2 = T.listTasks(pidA, false).find((x) => x.status === "queued")!;
 t("task move: 未注册目标拒绝", /未注册/.test(T.executeTaskAction({ action: "move", id: t2.id, to: "nope" }, ctxA)));
 t("task move: to=none", /无项目/.test(T.executeTaskAction({ action: "move", id: t2.id, to: "none" }, ctxA)) && T.getTask(t2.id)!.projectId === null);
+// update priority(只有排队任务能改; 1-9)
+const pr = T.executeTaskAction({ action: "add", title: "proj-a 改优先级", when: "later", project: "proj-a" }, ctxA);
+const prId = Number(/T(\d+)/.exec(pr)?.[1]);
+t("task update: 改排队任务优先级", /优先级 1 → 5/.test(T.executeTaskAction({ action: "update", id: prId, priority: 5 }, ctxA)) && T.getTask(prId)!.priority === 5);
+t("task update: priority 越界拒绝且不写库", /1-9/.test(T.executeTaskAction({ action: "update", id: prId, priority: 11 }, ctxA)) && T.getTask(prId)!.priority === 5);
+t("task update: 非排队任务改优先级拒绝", /非排队/.test(T.executeTaskAction({ action: "update", id: withSteps.id, priority: 2 }, ctxA)) && T.getTask(withSteps.id)!.priority === 1);
 // cancel
 const c1 = T.executeTaskAction({ action: "add", title: "proj-a 作废一", when: "later", project: "proj-a" }, ctxA);
 const c2 = T.executeTaskAction({ action: "add", title: "proj-a 作废二", when: "later", project: "proj-a" }, ctxA);

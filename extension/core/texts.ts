@@ -12,7 +12,7 @@ import { fmtTasks } from "./tasks.ts";
 import { clearContextNotes, listContextNotes } from "./context.ts";
 import { todayModelUsage } from "./messages.ts";
 
-export interface CmdCtx { getKey: () => string; getCwd: () => string; getScope: () => string }
+export interface CmdCtx { getKey: () => string; getCwd: () => string; getScope: () => string; openPanel?: (ctx: unknown) => Promise<void> }
 
 export function tasksText(args: string, key?: string): string {
   return fmtTasks((args ?? "").trim() === "all", key);
@@ -120,7 +120,15 @@ export function registerMemoryCommands(pi: ExtensionAPI, c: CmdCtx): void {
     const ui = (ctx as unknown as { ui?: { notify?: (msg: string, level?: string) => void } }).ui;
     ui?.notify?.(fn(args ?? ""), "info");
   };
-  pi.registerCommand("tasks", { description: "carliber-memory: 任务台账(/tasks [all])", handler: wrap((a) => tasksText(a, c.getKey())) });
+  pi.registerCommand("tasks", {
+    description: "carliber-memory: 任务台账(/tasks 面板: j/k 选 · h/l 展开折叠 · 回车 划步 | /tasks all 全部文本)",
+    handler: async (args: string | undefined, ctx: unknown) => {
+      const a = (args ?? "").trim();
+      if (!a && c.openPanel) { await c.openPanel(ctx); return; }
+      const ui = (ctx as unknown as { ui?: { notify?: (msg: string, level?: string) => void } }).ui;
+      ui?.notify?.(tasksText(a, c.getKey()), "info");
+    },
+  });
   pi.registerCommand("projects", { description: "carliber-memory: 项目注册表(/projects [list | add … | rm 名])", handler: wrap(projectsText) });
   pi.registerCommand("memory", { description: "carliber-memory: /memory(一屏) | find <关键词> | log [N]", handler: wrap((a) => memoryText(a, c)) });
   pi.registerCommand("worklog", { description: "carliber-memory: 工作日志原料(/worklog [--since N] [--project 名] [--all])", handler: wrap(worklogText) });

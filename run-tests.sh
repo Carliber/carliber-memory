@@ -7,7 +7,7 @@
 set -u
 set -o pipefail
 cd "$(dirname "$0")"
-LIST="${*:-lessons records compile observe surface context v7}"
+LIST="${*:-lessons records compile observe surface context v7 panel}"
 export CARLIBER_TEST=1
 export CARLIBER_AGENTS_MD=/nonexistent-agents.md
 fail=0

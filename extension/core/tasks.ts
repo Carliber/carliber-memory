@@ -1,5 +1,5 @@
 /**
- * tasks.ts — 任务台账 (v6 §11.1): 项目→任务两级, 每项目进行中 ≤1, 排队按 priority DESC, id ASC
+ * tasks.ts — 任务台账 (v6 §11.1): 项目→任务两级, 每项目进行中 ≤1, 每会话同时进行 ≤1, 排队按 priority DESC, id ASC
  */
 import { now } from "./base.ts";
 import { getRec, insertRec, listRecs, nextSeq, updateRec, type Rec } from "./store.ts";
@@ -76,6 +76,13 @@ export function sessionHasTask(key: string): boolean {
   return sessionCurrentTasks(key).length > 0;
 }
 
+/** 会话级限制: 一个会话同时只进行 1 个任务; 返回本会话正在进行的任务(排除 excludeId 自己) */
+function sessionActiveTask(key: string, excludeId?: number): Task | undefined {
+  return listRecs("task").map(recToTask).find((t) => t.status === "active" && t.sessionKeys.includes(key) && t.id !== excludeId);
+}
+const sessionBusyError = (t: Task): string =>
+  `Error: 本会话正在进行 T${t.id}(先 task suspend ${t.id} 或 task done ${t.id}); 一个会话同时只进行 1 个任务`;
+
 export interface TaskParams {
   action: string; title?: string; goal?: string; steps?: string[];
   when?: string; project?: string; to?: string; id?: number | number[];
@@ -117,6 +124,10 @@ export function executeTaskAction(p: TaskParams, ctx: TaskCtx): string {
     let pri = Number(p.priority ?? 1);
     if (!Number.isInteger(pri) || pri < 1 || pri > 9) pri = 1;
     const steps: Step[] = (Array.isArray(p.steps) ? p.steps : []).map((s) => ({ text: String(s), done: false }));
+    if (p.when === "now") {
+      const busy = sessionActiveTask(ctx.key);
+      if (busy) return sessionBusyError(busy);
+    }
     const prevActive = p.when === "now" && pid != null ? demoteActive(pid) : [];
     const seq = nextSeq("task_seq");
     const id = `T${seq}`;
@@ -140,6 +151,8 @@ export function executeTaskAction(p: TaskParams, ctx: TaskCtx): string {
     const t = getTask(p.id);
     if (!t) return `Error: 无任务 T${p.id}`;
     if (t.status !== "active" && t.status !== "queued") return `Error: T${p.id} 已归档, 不能接手`;
+    const busy = sessionActiveTask(ctx.key, t.id);
+    if (busy) return sessionBusyError(busy);
     let demoted: Task[] = [];
     if (t.projectId != null) demoted = demoteActive(t.projectId, t.id).filter((x) => x.id !== t.id);
     const rec = getRec(t.recId)!;
@@ -170,11 +183,16 @@ export function executeTaskAction(p: TaskParams, ctx: TaskCtx): string {
     if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
     const t = getTask(p.id);
     if (!t) return `Error: 无任务 T${p.id}`;
+    const pri = p.priority === undefined ? undefined : Number(p.priority);
+    if (pri !== undefined && t.status !== "queued") return `Error: T${p.id} 非排队任务, 只有排队任务能改优先级`;
+    if (pri !== undefined && (!Number.isInteger(pri) || pri < 1 || pri > 9)) return "Error: priority 须为 1-9 的整数";
+    const rec = getRec(t.recId)!;
     updateRec(t.recId, {
       ...(p.title !== undefined ? { title: p.title.trim().slice(0, 100) } : {}),
       ...(p.goal !== undefined ? { body: p.goal.trim() || null } : {}),
+      ...(pri !== undefined ? { data: { ...(rec.data ?? {}), priority: pri } } : {}),
     }, { type: "record.status", actor: "agent" });
-    return `已更新 T${t.id}`;
+    return `已更新 T${t.id}${pri !== undefined ? ` (优先级 ${t.priority} → ${pri})` : ""}`;
   }
   if (p.action === "move") {
     if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";

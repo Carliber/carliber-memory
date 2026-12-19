@@ -1,5 +1,5 @@
 /**
- * carliber-memory v7 — pi 宿主层入口(只做五件事: 事件接线 · 段投递 · 工具注册(10) · 命令注册(5) · 会话键+cwd)
+ * carliber-memory v7 — pi 宿主层入口(只做六件事: 事件接线 · 段投递 · 工具注册(10) · 命令注册(5) · 任务浮层+面板接线 · 会话键+cwd)
  * 所有判定/门禁/配额/编译/交接在 core/ 共享内核; 本文件仅存少量投递层阈值(HANDOFF_IDLE_MS)与送达成功记账。
  * 设计 docs/DESIGN-v7.md
  */
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 import { resolveScope, projectAction } from "./core/scope.ts";
 import { logAction } from "./core/actions.ts";
@@ -27,7 +27,12 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, widgetLines, taskCountsText } from "./core/tasks.ts";
+import { executeTaskAction, taskCountsText } from "./core/tasks.ts";
+import {
+  DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
+  newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
+  type PanelAct, type PanelState, type Seg,
+} from "./core/panel.ts";
 import { searchAll } from "./core/recall.ts";
 import { ensureSession, recordMaterial, settleSession, backfillStale } from "./core/handoff.ts";
 import { registerMemoryCommands } from "./core/texts.ts";
@@ -39,6 +44,15 @@ const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
 const HANDOFF_IDLE_MS = 10 * 60 * 1000;
 
 let pendingCompact = false;
+// 任务浮层/面板会话态(行结构在 core/panel.ts)
+let panel: PanelState = newPanelState();
+let dockKey = "";
+let dockHandle: OverlayHandleLike | undefined;
+let dockTui: { requestRender: () => void } | undefined;
+let dockComp: CompLike | undefined;
+let panelOpen = false;
+// 终端行数: 由 dock 的 visible(tw, th) 回调每帧更新(宿主每个渲染周期都调); 40 = 未知时的常见值
+let termRows = 40;
 let compactInstructions: string | undefined;
 
 function sessionKeyFromFile(file: string | null): string | null {
@@ -60,12 +74,19 @@ interface FooterDataLike {
   onBranchChange?: (cb: () => void) => () => void;
 }
 interface FooterComp { render: (width: number) => string[]; invalidate?: () => void; dispose?: () => void }
+interface OverlayHandleLike { setHidden: (hidden: boolean) => void; hide?: () => void }
+interface CompLike { render: (width: number) => string[]; invalidate: () => void; handleInput?: (data: string) => void; handleMouse?: (e: TuiMouseEvent) => TuiMouseEventResult | undefined }
+interface CustomOptsLike {
+  overlay?: boolean; overlayOptions?: Record<string, unknown>;
+  onHandle?: (h: OverlayHandleLike) => void; blocked?: { kind: string; message: string };
+}
 
 interface PiCtx {
   cwd: string; hasUI?: boolean;
   ui?: {
     notify: (msg: string, level?: string) => void;
     setWidget?: (name: string, lines: string[] | undefined) => void;
+    custom?: <T>(factory: (tui: { requestRender: () => void }, theme: ThemeLike, kb: { matches: (data: string, action: string) => boolean }, done: (r: T) => void) => CompLike, opts?: CustomOptsLike) => Promise<T>;
     setStatus?: (key: string, text: string | undefined) => void;
     setFooter?: (factory: ((tui: { requestRender: () => void }, theme: ThemeLike, fd: FooterDataLike) => FooterComp) | undefined) => void;
   };
@@ -180,12 +201,108 @@ export default function (pi: ExtensionAPI) {
     } catch { /* footer 失败不阻断 */ }
   };
 
-  const refreshWidget = (ctx: PiCtx | undefined, key: string | undefined): void => {
+  // ---- 任务浮层(dock: 常驻右上, nonCapturing 不抢键盘) + /tasks 对话框: 行结构在 core/panel.ts, 这里只着色+接线 ----
+  const paint = (rows: Seg[][], theme: ThemeLike): string[] =>
+    rows.map((row) => row.map((s) => (s.t ? theme.fg(s.c, s.t) : "")).join(""));
+  const dockOpts = () => ({ interactive: false as const, key: dockKey });
+
+  const openDock = (c: PiCtx): void => {
+    if (dockHandle || !c.ui?.custom) return;
+    void c.ui.custom<undefined>((tui, theme, _kb, done) => {
+      dockTui = tui;
+      let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
+      dockComp = {
+        // 渲染热路径(宿主每帧调 render)不读库: 缓存键 = (宽度, 高度上限), 窗口大小一变自动按新尺寸重算折行
+        render: (width: number) => {
+          const maxRows = dockMaxRows(termRows);
+          if (!cache || cacheW !== width || cacheRows !== maxRows) {
+            cacheW = width; cacheRows = maxRows;
+            cache = paint(panelView(panel, width, dockOpts(), "dock", maxRows).rows, theme);
+          }
+          return cache;
+        },
+        invalidate: () => { cache = undefined; },
+        handleInput: () => { done(undefined); },
+        // 鼠标: 左键点任务行就地展开/折叠, 点底行打开 /tasks 面板; 滚轮在内容超高时翻 dock, 不超高/到边界穿透给对话; 非左键不拦。命中判定在 core/panel.ts
+        handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
+          if (e.type === "wheel") {
+            if (!panelScroll(panel, "dock", (e.wheelDelta ?? 0) * WHEEL_LINES)) return undefined;
+            cache = undefined;
+            return { handled: true, render: true };
+          }
+          if (e.type !== "click") return e.type === "press" && e.button === "left" ? { handled: true, render: false } : undefined;
+          if (e.button !== "left") return undefined;
+          const hit = panelClick(panel, cacheW > 0 ? cacheW : DOCK_WIDTH, dockOpts(), "dock", e.y);
+          if (hit === "panel") { void openPanel(c); return { handled: true, render: false }; }
+          if (hit == null) return { handled: true, render: false };
+          cache = undefined;
+          return { handled: true, render: true };
+        },
+      };
+      return dockComp;
+    }, {
+      overlay: true,
+      // 宽度按终端比例(宿主每帧按当前终端宽解析, 窗口变了自动变); visible 每帧回调, 顺带记录终端行数给高度上限用
+      overlayOptions: { anchor: "top-right", ...DOCK_OVERLAY_SIZE, margin: 1, nonCapturing: true, visible: (tw: number, th: number) => { termRows = th; return tw >= DOCK_MIN_TERM_COLS; } },
+      onHandle: (h) => { dockHandle = h; refreshTaskUi(c); },
+    }).then(() => { dockHandle = undefined; dockTui = undefined; dockComp = undefined; });
+  };
+
+  const refreshTaskUi = (c: PiCtx | undefined): void => {
     try {
-      if (!ctx?.hasUI || !ctx.ui?.setWidget) return;
-      const lines = widgetLines(key);
-      ctx.ui.setWidget("carliber-task", lines.length ? lines : undefined);
-    } catch { /* widget 失败不阻断 */ }
+      if (!c?.hasUI || !c.ui?.custom) return;
+      if (!dockHandle || !dockComp) { openDock(c); return; }
+      dockComp.invalidate();
+      dockHandle.setHidden(panelRows(panel, DOCK_WIDTH, dockOpts()).length === 0);
+      dockTui?.requestRender();
+    } catch { /* 浮层失败不阻断 */ }
+  };
+
+  const openPanel = async (c: PiCtx): Promise<void> => {
+    if (panelOpen || !c.hasUI || !c.ui?.custom || !state) return;
+    const { sessionKey, cwd } = state;
+    panelOpen = true;
+    try {
+      await c.ui.custom<undefined>((tui, theme, kb, done) => {
+        let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
+        return {
+          // 面板打开期间宿主每帧也调 render: 缓存键 = (宽度, 高度上限); 按键/翻页/改优先级后失效
+          render: (width: number) => {
+            const maxRows = dialogMaxRows(termRows);
+            if (!cache || cacheW !== width || cacheRows !== maxRows) {
+              cacheW = width; cacheRows = maxRows;
+              cache = paint(panelView(panel, width, { interactive: true, key: sessionKey }, "dlg", maxRows).rows, theme);
+            }
+            return cache;
+          },
+          invalidate: () => { cache = undefined; },
+          handleInput: (data: string) => {
+            if (kb.matches(data, "tui.select.cancel")) { done(undefined); return; }
+            const act: PanelAct | null =
+              kb.matches(data, "tui.select.up") || matchesKey(data, "k") ? "up"
+              : kb.matches(data, "tui.select.down") || matchesKey(data, "j") ? "down"
+              : matchesKey(data, "right") || matchesKey(data, "l") ? "expand"
+              : matchesKey(data, "left") || matchesKey(data, "h") ? "collapse"
+              : matchesKey(data, "space") ? "toggle"
+              : matchesKey(data, "pageup") ? "page-up"
+              : matchesKey(data, "pagedown") ? "page-down"
+              : matchesKey(data, "=") || matchesKey(data, "+") ? "prio-up"
+              : matchesKey(data, "-") ? "prio-down"
+              : kb.matches(data, "tui.select.confirm") ? "step" : null;
+            if (!act) return;
+            const msg = panelAction(panel, act, { key: sessionKey, cwd, writerModel: writerModel() });
+            if (msg) c.ui?.notify?.(msg, "info");
+            cache = undefined;
+            tui.requestRender();
+          },
+        };
+      }, {
+        overlay: true,
+        overlayOptions: { anchor: "center", ...DIALOG_OVERLAY_SIZE, margin: 1, maxHeight: "70%" },
+        blocked: { kind: "question", message: "任务面板" },
+      });
+    } finally { panelOpen = false; }
+    refreshTaskUi(c);
   };
 
   pi.on("session_start", async (_event, ctx) => {
@@ -196,6 +313,8 @@ export default function (pi: ExtensionAPI) {
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
+    try { dockHandle?.hide?.(); } catch { /* 已被宿主 resetExtensionUI 移除 */ }
+    panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false;
     pendingCompact = false;
     compactInstructions = undefined;
     lastHandoffAt = 0;
@@ -204,7 +323,7 @@ export default function (pi: ExtensionAPI) {
     try { ensureSession(key, cwd); } catch { /* 开账失败不阻断 */ }
     setupFooter(c);
     refreshStatus(c);
-    refreshWidget(c, key);
+    refreshTaskUi(c);
     void backfillStale(key).catch(() => { /* 下次开账再试 */ });
     try { if (lessonSweepDue(sc.scope)) lessonSweep(sc.scope); } catch { /* 梳理失败不阻断 */ }
   });
@@ -298,7 +417,7 @@ export default function (pi: ExtensionAPI) {
       if (e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-context"] = ctxText;
     } catch { /* 注入失败不阻断 */ }
     refreshStatus(c);
-    refreshWidget(c, st.sessionKey);
+    refreshTaskUi(c);
   });
 
   // 硬闸: critical + hit 命中 -> block
@@ -393,7 +512,7 @@ export default function (pi: ExtensionAPI) {
     const st = state;
     const c = ctx as unknown as PiCtx | undefined;
     refreshStatus(c);
-    refreshWidget(c, st.sessionKey);
+    refreshTaskUi(c);
     const due = collectEnd(st);
     if (due.length) {
       const seg = buildSegment(due, st, "回合末");
@@ -422,7 +541,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "task",
     label: "Task Ledger",
-    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序); 一个会话同时只进行 1 个(add when=now/continue 被拒时, 先 suspend 或 done 当前任务)。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal,priority) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
     parameters: Type.Object({
       action: StringEnum(["add", "continue", "step", "suspend", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),
@@ -433,7 +552,7 @@ export default function (pi: ExtensionAPI) {
       to: Type.Optional(Type.String({ description: "move: 目标项目名/别名 或 none(无项目)" })),
       id: Type.Optional(Type.Union([Type.Number(), Type.Array(Type.Number())], { description: "任务 ID(T 后的数字); cancel 可传数组" })),
       stepDone: Type.Optional(Type.Number({ description: "step: 划掉第 N 步" })),
-      priority: Type.Optional(Type.Number({ description: "add: 1-9, 大的先做(默认 1)" })),
+      priority: Type.Optional(Type.Number({ description: "add: 1-9, 大的先做(默认 1); update: 改排队任务的优先级(1-9)" })),
       learned: Type.Optional(Type.String({ description: "done/step 归档: 可长期记住的一句话, 没有就不填" })),
       outcome: Type.Optional(Type.String({ description: "done/step 归档: 结果一句话" })),
     }),
@@ -443,7 +562,7 @@ export default function (pi: ExtensionAPI) {
       const key = state?.sessionKey ?? "ephemeral";
       const wm = c?.model?.id ?? writerModel();
       const text = executeTaskAction(params, { key, cwd, writerModel: wm });
-      refreshWidget(c, key);
+      refreshTaskUi(c);
       return { content: [{ type: "text", text }], details: {} };
     },
   });
@@ -653,5 +772,6 @@ export default function (pi: ExtensionAPI) {
     getKey: () => state?.sessionKey ?? "",
     getCwd: () => state?.cwd ?? process.cwd(),
     getScope: () => state?.scope ?? "none",
+    openPanel: async (ctx) => { if (ctx) await openPanel(ctx as unknown as PiCtx); },
   });
 }
