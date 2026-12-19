@@ -411,18 +411,33 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_compact", async (_event, ctx) => {
     pendingCompact = false;
     compactInstructions = undefined;
+    lastAssistantText = ""; // 压缩后旧 assistant 文本作废: 防自主判定用压缩前残留误推
     if (!state) return;
     state.injectedCount = {};
     state.compacting = false;
     state.runSegments = 0;
     refreshStatus(ctx as unknown as PiCtx);
-    // 压缩恢复(修「压缩完罢工」): 本会话有进行中任务 → 注入续跑锚(任务号/进度/当前步骤), 模型不停在摘要上; 无任务不注入
+    // 压缩恢复(修「压缩完罢工」): 本会话有进行中任务 → 注入续跑锚(任务号/进度/当前步骤);
+    // 自主模式 ON → 走 sendUserMessage(真用户消息, 直接驱动续跑); OFF → 素材注入(sendMessage, 打不打继续由用户说了算); 无任务不注入
     try {
       const mine = sessionCurrentTasks(state.sessionKey, process.pid).find((t) => t.status === "active");
       if (mine) {
-        pi.sendMessage({ customType: "carliber-memory", content: compactResumePrompt(mine), display: true, details: { compactResume: true } });
-        const total = mine.steps.length; const done = mine.steps.filter((s) => s.done).length;
-        try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩完成: 已注入任务恢复指令 T${mine.id} [${done}/${total}]`, "info"); } catch { /* 忽略 */ }
+        if (autonomyOn) {
+          autoChain = 0; // 压缩=新阶段, 连续计数重置
+          try {
+            await pi.sendUserMessage(compactResumePrompt(mine), { deliverAs: "followUp" });
+            const total = mine.steps.length; const done = mine.steps.filter((s) => s.done).length;
+            try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩完成: 自主模式已发送继续指令 T${mine.id} [${done}/${total}]`, "info"); } catch { /* 忽略 */ }
+          } catch (e) {
+            // 发送失败降级素材注入, 不阻断
+            pi.sendMessage({ customType: "carliber-memory", content: compactResumePrompt(mine), display: true, details: { compactResume: true } });
+            try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩恢复: 继续指令发送失败(${String(e).slice(0, 50)}), 已改素材注入`, "warning"); } catch { /* 忽略 */ }
+          }
+        } else {
+          pi.sendMessage({ customType: "carliber-memory", content: compactResumePrompt(mine), display: true, details: { compactResume: true } });
+          const total = mine.steps.length; const done = mine.steps.filter((s) => s.done).length;
+          try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩完成: 已注入任务恢复锚 T${mine.id} [${done}/${total}]`, "info"); } catch { /* 忽略 */ }
+        }
       }
     } catch { /* 恢复注入失败不阻断 */ }
   });
@@ -885,7 +900,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "context_compact",
     label: "压缩上下文",
-    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由 pi 原生完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 建议参考线 200k/350k/500k tokens 自行判断; instructions 可选, 写本次摘要特别要保留的重点",
+    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由 pi 原生完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 三档递进(绝对 tokens, 装载段预算行会动态报档): 过 200k 开始准备(规划收口点, 关键细节先存档), 过 350k 软上限(最好不超过, 找自然断点压缩), 超 500k 硬警告(立即压缩); instructions 可选, 写本次摘要特别要保留的重点",
     parameters: Type.Object({
       instructions: Type.Optional(Type.String({ description: "可选: 本次摘要特别要保留的重点" })),
     }),

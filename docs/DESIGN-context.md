@@ -88,6 +88,7 @@ export function renderContextSection(input: ContextSectionInput): string;
 ```
 
   - 占用行: tokens 为 null 时写 `?`; `k = Math.round(n/1000)`; contextWindow 为 null 时写 `?`。
+  - **三档递进动态状态** (tokens 非空时, compactTier 判定, 追加在占用行末尾): 过 200k 开始准备 → `已过 200k 准备线: 规划收口点, 关键细节先 context_note 存档`; 过 350k 软上限 → `已过 350k 软上限: 最好不超过, 找自然断点压缩`; 超 500k 硬警告 → `⚠超 500k 硬限: 立即调 context_compact 压缩`。未过 200k 无状态; 三档递进语义由用户拍板(2026-12-20): 200k 准备/350k 软上限/500k 警告, 不是「到 200k 就压」。
   - 无 notes: 只输出第一行占用/提示行 (不输出 `[重要内容…]` 段)。
   - 预算裁剪 (含头尾总长 ≤ budget): 头部占一行必保; 依次装 notes; 装不下时停止并追加
     `…另有 <剩余条数> 条未装入 (用 context_note list 查看)`; 单条超剩余空间时整条跳过 (不截断原文)。总长硬不超 budget。
@@ -135,7 +136,7 @@ try {
 
 `context_compact`:
 - `name: "context_compact"`, `label: "压缩上下文"`
-- `description` 要点: 由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由 pi 原生完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; **要保留的细节先 context_note add 再调用本工具**; 建议参考线 200k/350k/500k tokens 自行判断; instructions 可选, 写本次摘要特别要保留的重点。
+- `description` 要点: 由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由 pi 原生完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; **要保留的细节先 context_note add 再调用本工具**; 三档递进(绝对 tokens, 装载段预算行会动态报档): 过 200k 开始准备(规划收口点, 关键细节先存档), 过 350k 软上限(最好不超过, 找自然断点压缩), 超 500k 硬警告(立即压缩); instructions 可选, 写本次摘要特别要保留的重点。
 - `promptSnippet: "context_compact(instructions?): 自行决定压缩时机 (轮间执行, 不打断任务)"`
 - `parameters`: `instructions: Type.Optional(Type.String)`。
 - `execute`: 若 `state?.compacting` → `压缩正在进行中, 无需重复调用。`; 否则置 `pendingCompact = true; compactInstructions = params.instructions?.trim() || undefined;` 返回 `已安排轮间压缩: 本轮结束后自动执行, 不打断当前工作; 压缩完成后你保存的重要内容会自动注入回上下文。`
@@ -160,7 +161,8 @@ try {
   ```
   (pi 的 `ctx.compact` 即 `ExtensionContext.compact(options)`; 在 `agent_settled` 调用是轮间安全点。`onError` 不复位 pending、不自动重试。)
 - `session_before_compact`: **保持现有** (`state.compacting = true`), **不得** return compaction (放行 pi 原生摘要)。
-- `session_compact` (现有 handler 内追加): `pendingCompact = false; compactInstructions = undefined;` (现有已做 `state.injectedCount={}; state.compacting=false; state.runSegments=0;` 保留)。
+- `session_compact` (现有 handler 内追加): `pendingCompact = false; compactInstructions = undefined; lastAssistantText = ""` (旧 assistant 文本作废, 防自主判定用压缩前残留误推; 现有已做 `state.injectedCount={}; state.compacting=false; state.runSegments=0;` 保留)。
+- **压缩恢复注入 (T18, 2026-12-20)**: session_compact 时若本会话有进行中任务(`sessionCurrentTasks` 活会话隔离) → 注入续跑锚(任务号/进度/当前步骤, `compactResumePrompt`)。**通道分档 (2026-12-20 用户拍板「符合自主模式就自动继续干活」)**: 自主模式 ON → `pi.sendUserMessage(..., { deliverAs: "followUp" })` 真用户消息直接驱动续跑(发送失败降级素材注入, autoChain 重置=压缩算新阶段); OFF → `pi.sendMessage(customType: "carliber-memory")` 素材注入(锚给到, 继不继续由用户说了算); 无任务不注入。
 - `session_compact_failed` (现有 handler 改为): `if (state) state.compacting = false; pendingCompact = false; compactInstructions = undefined;` + 若 `!event.aborted` → `ctx.ui.notify("carliber-memory: 压缩失败: " + (event.errorMessage ?? "未知错误"), "error")`。
 - 不新增 `context` hook / 不新增 sendMessage 注入。
 
@@ -229,7 +231,7 @@ export function contextText(argsStr: string, ctx: CmdCtx, usage?: { tokens: numb
 ## 8. 硬约束清单 (实现时逐条核对)
 
 - [ ] 不接管 `session_before_compact` (不返回 `compaction`)。
-- [ ] 不设阈值/档位/提醒/强制压缩; 200k/350k/500k 只出现在工具描述文字里。
+- [ ] 不设强制压缩; 三档(200k 准备/350k 软上限/500k 硬警告)以绝对 tokens 呈现在工具描述文字 + 装载段预算行动态报档(compactTier), 压不压仍由模型/用户自决。
 - [ ] 不改 facts/lessons/diary/task 既有函数与语义; 不建新表。
 - [ ] 零网络: `context.ts` 不出现 fetch/http; 沿用 v6 A2 扫描。
 - [ ] 凭据不入库 (`isSensitiveText` 拒收)。

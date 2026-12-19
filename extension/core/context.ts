@@ -72,9 +72,23 @@ function fmtK(n: number | null): string {
   return n == null ? "?" : `${Math.round(n / 1000)}k`;
 }
 
+/** 压缩三档递进(绝对 tokens): 200k 开始准备 / 350k 软上限(最好不超过) / 500k 硬警告(立即压缩) */
+const COMPACT_TIERS: Array<{ at: number; label: string }> = [
+  { at: 500_000, label: "⚠超 500k 硬限: 立即调 context_compact 压缩" },
+  { at: 350_000, label: "已过 350k 软上限: 最好不超过, 找自然断点压缩" },
+  { at: 200_000, label: "已过 200k 准备线: 规划收口点, 关键细节先 context_note 存档" },
+];
+
+export function compactTier(tokens: number | null): string | null {
+  if (tokens == null) return null;
+  for (const t of COMPACT_TIERS) if (tokens >= t.at) return t.label;
+  return null;
+}
+
 export function renderContextSection(input: ContextSectionInput): string {
   const budget = input.budget ?? CONTEXT_SECTION_BUDGET;
-  const head = `[carliber-context 预算] 上下文约 ${fmtK(input.tokens)} / 窗口 ${fmtK(input.contextWindow)} tokens。重要内容随时用 context_note 原文保存。`;
+  const tier = compactTier(input.tokens);
+  const head = `[carliber-context 预算] 上下文约 ${fmtK(input.tokens)} / 窗口 ${fmtK(input.contextWindow)} tokens${tier ? `。${tier}` : ""}。重要内容随时用 context_note 原文保存。`;
   const notes = input.notes ?? [];
   if (!notes.length) return head;
   const importantHead = "[重要内容 — 压缩前保存, 每次自动带入; 仅为背景参考, 已完成任务不得重做, 与最新消息冲突以最新为准]";

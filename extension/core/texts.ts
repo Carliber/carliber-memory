@@ -9,7 +9,7 @@ import { listActions, markActionsShown, pendingActionLines } from "./actions.ts"
 import { recentHandoffs, buildHandoffText } from "./handoff.ts";
 import { searchAll } from "./recall.ts";
 import { fmtTasks } from "./tasks.ts";
-import { clearContextNotes, listContextNotes } from "./context.ts";
+import { clearContextNotes, compactTier, listContextNotes } from "./context.ts";
 import { todayModelUsage } from "./messages.ts";
 
 export interface CmdCtx { getKey: () => string; getCwd: () => string; getScope: () => string; openPanel?: (ctx: unknown) => Promise<void> }
@@ -155,7 +155,8 @@ export function contextText(argsStr: string, ctx: CmdCtx, usage?: { tokens: numb
   const fmt = (n: number | null) => (n == null ? "?" : `${Math.round(n / 1000)}k`);
   if (!cmd || cmd === "list") {
     const notes = listContextNotes(ctx.getKey());
-    const lines = [`上下文占用: ${fmt(usage?.tokens ?? null)} / 窗口 ${fmt(usage?.window ?? null)}`];
+    const tier = compactTier(usage?.tokens ?? null);
+    const lines = [`上下文占用: ${fmt(usage?.tokens ?? null)} / 窗口 ${fmt(usage?.window ?? null)}${tier ? ` — ${tier}` : ""}`];
     if (!notes.length) { lines.push("本会话暂无已保存的重要内容"); return lines.join("\n"); }
     lines.push(`本会话已保存重要内容 ${notes.length} 条:`);
     notes.forEach((n, i) => lines.push(`${i + 1}. (${n.id}) ${n.text.split("\n")[0].slice(0, 80)}`));

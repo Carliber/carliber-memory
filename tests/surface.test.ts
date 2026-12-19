@@ -4,6 +4,7 @@
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 process.env.CARLIBER_STATE_DIR = mkdtempSync(join(tmpdir(), "cm-surface-"));
 process.env.CARLIBER_AGENTS_MD = "/nonexistent-agents.md";
@@ -20,7 +21,7 @@ function t(name: string, ok: boolean, extra = "") {
 }
 
 // ---- A2 零网络: 源码不出现网络调用/外部地址 ----
-const root = new URL("../extension/", import.meta.url).pathname;
+const root = fileURLToPath(new URL("../extension/", import.meta.url));
 const coreDir = join(root, "core");
 const files = [...readdirSync(coreDir).filter((f) => f.endsWith(".ts")).map((f) => join(coreDir, f)), join(root, "index.ts"), join(root, "settle.mjs")];
 let violations: string[] = [];
@@ -66,7 +67,7 @@ t("A1: 不接管摘要(session_before_compact 不返回 compaction)", !/compacti
 t("A1: 无审批/待审命令", !/registerCommand\("(approve|reject|lesson|pending|noise|useful)/.test(textsSrc + indexSrc));
 t("A1: 宿主只接线(无阈值/正则判定逻辑)", !/quotaFor|titleSimilar|CORRECTION_RE|isVaguePattern|threshold/i.test(indexSrc));
 t("A1: recall 描述含强制句", indexSrc.includes("凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。"));
-t("A1: pi 固定位置 widget 接线(内核出文案, 宿主 setWidget)", indexSrc.includes('setWidget("carliber-task"') && indexSrc.includes("widgetLines(") && !indexSrc.includes('"▣ T'));
+t("A1: pi 固定位置 widget 接线(T15 dock: 宿主 setWidget + panelView 渲染)", indexSrc.includes('setWidget("carliber-dock"') && indexSrc.includes("panelView(") && !indexSrc.includes('"▣ T'));
 t("A1: 自绘 footer 接线(setFooter/setStatus ctx/宽度截断)", indexSrc.includes("setFooter(") && indexSrc.includes('setStatus("ctx"') && indexSrc.includes("truncateToWidth(") && indexSrc.includes("visibleWidth("));
 
 // ---- A9 脱敏 ----
@@ -115,7 +116,7 @@ t("沙箱守卫: 非测试入口名不拦(如实库只读查询脚本)", (() => 
 })());
 
 // ---- 指纹行 ----
-t("运行态指纹: 首行含版本+代码hash前缀+加载时间", /^carliber-memory v7\.0\.0 · 代码 [0-9a-f]+|nogit[+]? · 加载于 \d\d-\d\d \d\d:\d\d$/.test(B.buildTag()), B.buildTag());
+t("运行态指纹: 首行含版本+代码hash前缀+加载时间", /^carliber-memory v7\.\d+\.\d+ · 代码 [0-9a-f]+|nogit[+]? · 加载于 \d\d-\d\d \d\d:\d\d$/.test(B.buildTag()), B.buildTag());
 t("记录默认 counters 由各 kind 初始化(零 pending 状态)", (() => {
   const r = ST.insertRec({ id: "l:surface", kind: "lesson", scope: "none", status: "active", title: "x", data: {}, counters: {} });
   return r.status === "active";

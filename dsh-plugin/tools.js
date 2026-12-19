@@ -221,7 +221,7 @@ export function registerTools(ctx) {
 
   ctx.tools.register({
     name: "context_compact",
-    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由当前宿主原生摘要完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 建议参考线 200k/350k/500k tokens 自行判断",
+    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由当前宿主原生摘要完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 三档递进(绝对 tokens, 装载段预算行会动态报档): 过 200k 开始准备(规划收口点, 关键细节先存档), 过 350k 软上限(最好不超过, 找自然断点压缩), 超 500k 硬警告(立即压缩)",
     parameters: {
       type: "object", additionalProperties: false,
       properties: { instructions: { type: "string" } },

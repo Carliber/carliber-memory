@@ -4,6 +4,7 @@
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 process.env.CARLIBER_STATE_DIR = mkdtempSync(join(tmpdir(), "cm-context-"));
 process.env.CARLIBER_AGENTS_MD = "/nonexistent-agents.md";
@@ -68,10 +69,19 @@ t("clear: 只清本会话并返回条数", (() => {
 
 // ---- renderContextSection ----
 const noNotes212 = CX.renderContextSection({ notes: [], tokens: 212000, contextWindow: 1000000 });
-t("render 无 notes: 仅一行含预算头 + 212k/1000k", noNotes212.startsWith("[carliber-context 预算]") && !noNotes212.includes("\n")
-  && noNotes212.includes("212k / 窗口 1000k") && !noNotes212.includes("[重要内容"), noNotes212);
+t("render 无 notes: 仅一行含预算头 + 212k/1000k + 准备档状态", noNotes212.startsWith("[carliber-context 预算]") && !noNotes212.includes("\n")
+  && noNotes212.includes("212k / 窗口 1000k") && noNotes212.includes("已过 200k 准备线") && !noNotes212.includes("[重要内容"), noNotes212);
 const noNotesNull = CX.renderContextSection({ notes: [], tokens: null, contextWindow: null });
 t("render 无 notes: null 占用写 ?", noNotesNull.includes("上下文约 ? / 窗口 ? tokens"), noNotesNull);
+
+// ---- 三档递进状态 ----
+const tierOf = (tokens: number) => CX.renderContextSection({ notes: [], tokens, contextWindow: 1000000 });
+t("三档: 199k 未过线无档位词", !/准备线|软上限|硬限/.test(tierOf(199_999)));
+t("三档: 200k 准备线(存档规划收口)", tierOf(200_000).includes("已过 200k 准备线: 规划收口点"));
+t("三档: 349k 仍准备档(未到软上限)", tierOf(349_999).includes("已过 200k 准备线") && !tierOf(349_999).includes("软上限"));
+t("三档: 350k 软上限(最好不超过)", tierOf(350_000).includes("已过 350k 软上限: 最好不超过"));
+t("三档: 499k 仍软上限(未到硬限)", tierOf(499_999).includes("已过 350k 软上限") && !tierOf(499_999).includes("硬限"));
+t("三档: 500k 硬警告(立即压缩)", tierOf(500_000).includes("⚠超 500k 硬限: 立即调 context_compact 压缩"));
 
 const mk = (i: number, len: number) => ({
   id: `n:${i}`, sessionKey: "s", cwd: "/", text: `条目${i}-${"字".repeat(len)}`,
@@ -93,7 +103,7 @@ const extreme = (() => { try { const s = CX.renderContextSection({ notes: notes3
 t("render 极小预算: 不炸且头部保留", extreme);
 
 // ---- 源码守卫 A2 ----
-const src = readFileSync(new URL("../extension/core/context.ts", import.meta.url).pathname, "utf8");
+const src = readFileSync(fileURLToPath(new URL("../extension/core/context.ts", import.meta.url)), "utf8");
 t("A2: context.ts 无 fetch( / http", !/\bfetch\s*\(/.test(src) && !/https?:\/\//.test(src));
 
 console.log(`\ncontext: ${pass} passed, ${fail} failed`);
