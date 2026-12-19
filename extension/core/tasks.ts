@@ -206,6 +206,15 @@ export function executeTaskAction(p: TaskParams, ctx: TaskCtx): string {
     archiveTask(t, { learned: p.learned, outcome: p.outcome }, ctx.key, ctx.writerModel);
     return `T${t.id} 已归档${p.outcome ? `: ${p.outcome.slice(0, 40)}` : ""}`;
   }
+  if (p.action === "suspend") {
+    if (typeof p.id !== "number") return "Error: id 必填(单个任务号)";
+    const t = getTask(p.id);
+    if (!t) return `Error: 无任务 T${p.id}`;
+    if (t.status !== "active" && t.status !== "queued") return `Error: T${p.id} 已归档, 无需挂起`;
+    const rec = getRec(t.recId)!;
+    updateRec(t.recId, { status: "queued", data: { ...(rec.data ?? {}), session_keys: [] } }, { type: "record.status", actor: "agent" });
+    return `T${t.id} 已挂起回排队(解除本会话接手): ${t.title}`;
+  }
   if (p.action === "cancel") {
     const ids = Array.isArray(p.id) ? p.id : (typeof p.id === "number" ? [p.id] : []);
     if (!ids.length) return "Error: id 必填(任务号或数组)";

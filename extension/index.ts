@@ -422,9 +422,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "task",
     label: "Task Ledger",
-    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | update(id,title,goal) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) | list(project?)",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序)。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
     parameters: Type.Object({
-      action: StringEnum(["add", "continue", "step", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
+      action: StringEnum(["add", "continue", "step", "suspend", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),
       goal: Type.Optional(Type.String({ description: "add/update: 目标/完成标准" })),
       steps: Type.Optional(Type.Array(Type.String(), { description: "add: 步骤清单,一次性拆到原子" })),

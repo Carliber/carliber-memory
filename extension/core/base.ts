@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 
-export const VERSION = "7.0.0";
+export const VERSION = "7.1.0";
 export const REAL_STATE_DIR = join(homedir(), ".local", "state", "carliber-memory");
 export const STATE_DIR = process.env.CARLIBER_STATE_DIR ?? REAL_STATE_DIR;
 export const DB_PATH = join(STATE_DIR, "memory.db");
