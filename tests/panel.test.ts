@@ -26,7 +26,7 @@ const widths = (rows: P.Seg[][], w: number) => rows.every((r) => P.dispWidth(fla
 const key = "sPanel"; const ctx = { key, cwd: "/tmp/panel", writerModel: "test" };
 const BIG = 1000;   // 不超高
 // dock 视图(本会话 key); dialog 视图(可选中)
-const dock = (st: P.PanelState, maxRows = BIG) => P.panelView(st, P.DOCK_WIDTH, { interactive: false, key }, "dock", maxRows);
+const dock = (st: P.PanelState, maxRows = BIG) => { st.min = false; return P.panelView(st, P.DOCK_WIDTH, { interactive: false, key }, "dock", maxRows); };   // 完整布局测试(min 默认 true=平时一行, 见末尾摘要行用例)
 const dlg = (st: P.PanelState, maxRows = BIG) => P.panelView(st, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", maxRows);
 
 // ---------- 宽度口径 ----------
@@ -235,6 +235,8 @@ t("项目标识: 无项目的任务行没有项目标识", dP.filter((l) => /[�
 t("排序: 不传当前项目 → 有项目(排队)仍在无项目(进行中)之前(既有口径: 项目>状态)", pos(oPlain, "多步任务") > pos(oPlain, "面板项目任") && pos(oPlain, "别的会话的任务") > pos(oPlain, "面板项目任"), `${pos(oPlain, "面板项目任")} vs ${pos(oPlain, "多步任务")}/${pos(oPlain, "别的会话的任务")}`);
 t("排序: 传当前项目 → 当前项目任务排到其他项目进行中之前", pos(oProj, "面板项目任务") < pos(oProj, "多步任务") && pos(oProj, "面板项目任务") < pos(oProj, "别的会话的任务"), `${pos(oProj, "面板项目任务")} vs ${pos(oProj, "多步任务")}/${pos(oProj, "别的会话的任务")}`);
 t("排序+项目标识: 行宽不变", widths(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj), P.DOCK_WIDTH));
+t("当前项目显示: 顶行 = 任务 N · 项目名(有当前项目)", (() => { const top = flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj)[0]); return top.includes("任务 ") && top.includes("panel-proj"); })(), flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj)[0]));
+t("当前项目显示: 无当前项目 → 顶行只有 任务 N(无项目名)", (() => { const top = flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain)[0]); return top.startsWith("╭─ 任务 ") && !/·/.test(top); })(), flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain)[0]));
 
 // ---------- 最小化: 点 dock 顶行 → 收成右上一行; 再点恢复 ----------
 const mAdd = T.executeTaskAction({ action: "add", title: "最小化任务", steps: ["甲", "乙", "丙"], when: "now" }, ctx);
@@ -244,15 +246,20 @@ const sM = P.newPanelState();
 const vM = dock(sM);
 t("最小化: 正常态点顶行 → \"min\", 其他不变(仍可点任务行)", P.panelClick(sM, P.DOCK_WIDTH, oDock, "dock", 0) === "min" && (() => { const sX = P.newPanelState(); return P.panelClick(sX, P.DOCK_WIDTH, oDock, "dock", 1) !== "min"; })());
 sM.min = true;
-const mRows = flats(dock(sM).rows);
-t("最小化: 单行, 含 进行中任务摘要(▣ T 号/标题/计数/百分比), 行宽==DOCK_WIDTH", mRows.length === 1 && mRows[0].includes(`▣ T${mId}`) && mRows[0].includes("最小化任务") && mRows[0].includes("[1/3]") && mRows[0].includes("33%") && P.dispWidth(mRows[0]) === P.DOCK_WIDTH, JSON.stringify(mRows));
-t("最小化: 单行不含框线/底行/排队任务/步骤", !mRows[0].includes("╭") && !mRows[0].includes("╰") && !mRows[0].includes("排队") && !mRows[0].includes("解包"));
+const mRows = flats(P.panelView(sM, P.DOCK_WIDTH, oDock, "dock", 3).rows);
+t("最小化: 单行, 含 摘要(▣ T 号/标题/当前步骤▸/计数), 行宽==DOCK_WIDTH", mRows.length === 1 && mRows[0].includes(`▣ T${mId}`) && mRows[0].includes("最小化任务") && mRows[0].includes("▸ 乙") && mRows[0].includes("[1/3]") && P.dispWidth(mRows[0]) === P.DOCK_WIDTH, JSON.stringify(mRows));
+t("最小化: 单行不含框线/底行/排队任务/百分比", !mRows[0].includes("╭") && !mRows[0].includes("╰") && !mRows[0].includes("排队") && !mRows[0].includes("解包") && !mRows[0].includes("%"));
 t("最小化: 点该行 → \"restore\"; 对话框模式无最小化", P.panelClick(sM, P.DOCK_WIDTH, oDock, "dock", 0) === "restore" && (() => { const s = P.newPanelState(); s.min = true; const g = P.panelView(s, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", 100).rows; return g.length > 1; })());
 sM.min = false;
 t("恢复: 回到多行完整布局", dock(sM).rows.length === dock(P.newPanelState()).rows.length);
 const sM2 = P.newPanelState(); sM2.min = true;
-t("最小化: 无任务仍无行(hide 逻辑不变)", P.panelView(sM2, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100).rows.length === 0);
-t("最小化: 有库任务但无本会话接手 → 无行(最小化行=正在执行的任务)", (() => { const s = P.newPanelState(); s.min = true; return P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100).rows.length === 0; })());
+t("最小化: 有库任务但无本会话接手 → 自动回落完整布局(不卡成空框)", (() => { const s = P.newPanelState(); s.min = true; const v = P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); const full = P.panelView(P.newPanelState(), P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); return v.rows.length === full.rows.length && v.rows.length > 1; })());
+t("最小化: 任务归档后 min 自动恢复(框不消失)", (() => { const s = P.newPanelState(); s.min = true; const n1 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; const closed = T.executeTaskAction({ action: "done", id: mId }, ctx); const n2 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; return /已归档/.test(closed) && n1 === 1 && n2 > 1; })());
+
+// ---------- 会话项目显示: dock 最小化行(顶行收起后的唯一入口) ----------
+T.executeTaskAction({ action: "add", title: "会话项目最小化任务", steps: ["甲"], when: "now" }, ctx);
+t("当前项目显示: 最小化行含 [项目名]+标题(截断)+当前步骤▸+计数", (() => { const s = P.newPanelState(); s.min = true; const r = flats(P.panelView(s, P.DOCK_WIDTH, oProj, "dock", 3).rows); return r.length === 1 && r[0].includes("[panel-proj]") && r[0].includes("会话项目最小") && r[0].includes("▸ 甲") && r[0].includes("[0/1]"); })(), (() => { const s = P.newPanelState(); s.min = true; return flats(P.panelView(s, P.DOCK_WIDTH, oProj, "dock", 3).rows)[0]; })());
+t("当前项目显示: 最小化行无当前项目时只有任务摘要(无项目名)", (() => { const s = P.newPanelState(); s.min = true; const r = flats(P.panelView(s, P.DOCK_WIDTH, oPlain, "dock", 3).rows); return r.length === 1 && !r[0].includes("[panel-proj]") && r[0].includes("会话项目最小化任务"); })(), (() => { const s = P.newPanelState(); s.min = true; return flats(P.panelView(s, P.DOCK_WIDTH, oPlain, "dock", 3).rows)[0]; })());
 
 console.log(`=== panel: pass=${pass} fail=${fail} ===`);
 process.exit(fail ? 1 : 0);

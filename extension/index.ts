@@ -41,6 +41,7 @@ import {
 } from "./core/context.ts";
 import {
   AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, getAutonomy, setAutonomy,
+  buildThinkLangSection, isMostlyEnglish,
 } from "./core/autonomy.ts";
 
 const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
@@ -51,7 +52,7 @@ let pendingCompact = false;
 let panel: PanelState = newPanelState();
 let dockKey = "";
 let dockHandle: OverlayHandleLike | undefined;
-let dockTui: { requestRender: () => void } | undefined;
+let dockTui: { requestRender: () => void; terminal?: { rows: number } } | undefined;
 let dockComp: CompLike | undefined;
 let panelOpen = false;
 // 任务未收口提醒: run 开始时的任务快照 + 本 run 工具调用数 + 已提醒过的任务(每任务每会话一次)
@@ -67,6 +68,7 @@ let autoChain = 0;              // 连续自动继续次数(用户真实输入�
 let autoBusy = false;           // 已注入等待新 run 开始: 同一空闲期不重复注入
 let chainNotified = false;      // 达上限只提醒一次
 let lastAssistantText = "";     // 最后一条 assistant 文本(message_end 持续刷新, settled 时用)
+let thinkLangRemind = false;    // 英文思考检测: 上轮 thinking 为英文 → 本轮注入提醒后清零
 
 function sessionKeyFromFile(file: string | null): string | null {
   if (!file) return null;
@@ -245,46 +247,42 @@ export default function (pi: ExtensionAPI) {
   const dockOpts = () => ({ interactive: false as const, key: dockKey, projectId: state?.projectId ?? null, pid: process.pid });
 
   const openDock = (c: PiCtx): void => {
-    if (dockHandle || !c.ui?.custom) return;
-    void c.ui.custom<undefined>((tui, theme, _kb, done) => {
-      dockTui = tui;
-      let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
-      dockComp = {
-        // 渲染热路径(宿主每帧调 render)不读库: 缓存键 = (宽度, 高度上限), 窗口大小一变自动按新尺寸重算折行
-        render: (width: number) => {
-          const maxRows = dockMaxRows(termRows);
-          if (!cache || cacheW !== width || cacheRows !== maxRows) {
-            cacheW = width; cacheRows = maxRows;
-            cache = paint(panelView(panel, width, dockOpts(), "dock", maxRows).rows, theme);
-          }
-          return cache;
-        },
-        invalidate: () => { cache = undefined; },
-        handleInput: () => { done(undefined); },
-        // 鼠标: 左键点任务行就地展开/折叠, 点底行打开 /tasks 面板; 滚轮在内容超高时翻 dock, 不超高/到边界穿透给对话; 非左键不拦。命中判定在 core/panel.ts
-        handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
-          if (e.type === "wheel") {
-            if (!panelScroll(panel, "dock", (e.wheelDelta ?? 0) * WHEEL_LINES)) return undefined;
+    if (dockComp || !c.ui?.setWidget) return;
+    try {
+      c.ui.setWidget("carliber-dock", (tui, theme) => {
+        dockTui = tui;
+        let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
+        dockComp = {
+          // 渲染热路径(宿主每帧调 render)不读库: 缓存键 = (宽度, 高度上限), 窗口大小一变自动按新尺寸重算折行
+          // 平时一行(min=true, ▣ 任务摘要+会话项目), 点击展开完整面板; 窄终端隐藏(空行); 无任务时 0 行自动消失
+          render: (width: number) => {
+            if (width < DOCK_MIN_TERM_COLS) return [];
+            const maxRows = dockMaxRows(dockTui?.terminal?.rows ?? termRows);
+            if (!cache || cacheW !== width || cacheRows !== maxRows) {
+              cacheW = width; cacheRows = maxRows;
+              cache = paint(panelView(panel, width, dockOpts(), "dock", maxRows).rows, theme);
+            }
+            return cache;
+          },
+          invalidate: () => { cache = undefined; },
+          // 鼠标: 摘要行点击 → 中间大浮层面板(openPanel); 回落态(无本会话任务)保留就地展开/底行面板。命中判定在 core/panel.ts
+          handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
+            if (e.type === "wheel") {
+              if (!panelScroll(panel, "dock", (e.wheelDelta ?? 0) * WHEEL_LINES)) return undefined;
+              return { handled: true, render: true };
+            }
+            if (e.type !== "click") return e.type === "press" && e.button === "left" ? { handled: true, render: false } : undefined;
+            if (e.button !== "left") return undefined;
+            const hit = panelClick(panel, cacheW > 0 ? cacheW : DOCK_WIDTH, dockOpts(), "dock", e.y);
+            if (hit === "panel" || hit === "restore" || hit === "min") { void openPanel(c); return { handled: true, render: false }; }
+            if (hit == null || typeof hit !== "number") return { handled: true, render: false };
             cache = undefined;
             return { handled: true, render: true };
-          }
-          if (e.type !== "click") return e.type === "press" && e.button === "left" ? { handled: true, render: false } : undefined;
-          if (e.button !== "left") return undefined;
-          const hit = panelClick(panel, cacheW > 0 ? cacheW : DOCK_WIDTH, dockOpts(), "dock", e.y);
-          if (hit === "panel") { void openPanel(c); return { handled: true, render: false }; }
-          if (hit === "min" || hit === "restore") { panel.min = hit === "min"; cache = undefined; return { handled: true, render: true }; }
-          if (hit == null) return { handled: true, render: false };
-          cache = undefined;
-          return { handled: true, render: true };
-        },
-      };
-      return dockComp;
-    }, {
-      overlay: true,
-      // 宽度按终端比例(宿主每帧按当前终端宽解析, 窗口变了自动变); visible 每帧回调, 顺带记录终端行数给高度上限用
-      overlayOptions: { anchor: "top-right", ...DOCK_OVERLAY_SIZE, margin: 1, nonCapturing: true, visible: (tw: number, th: number) => { termRows = th; return tw >= DOCK_MIN_TERM_COLS; } },
-      onHandle: (h) => { dockHandle = h; refreshTaskUi(c); },
-    }).then(() => { dockHandle = undefined; dockTui = undefined; dockComp = undefined; });
+          },
+        };
+        return dockComp;
+      }, { placement: "aboveEditor" });
+    } catch { /* widget 失败不阻断 */ }
   };
 
   /** 任务动作后同步会话当前项目(本会话进行中任务的项目; 无进行中 → null) */
@@ -294,12 +292,11 @@ export default function (pi: ExtensionAPI) {
 
   const refreshTaskUi = (c: PiCtx | undefined): void => {
     try {
-      if (!c?.hasUI || !c.ui?.custom) return;
-      if (!dockHandle || !dockComp) { openDock(c); return; }
+      if (!c?.hasUI || !c.ui?.setWidget) return;
+      if (!dockComp) { openDock(c); return; }
       dockComp.invalidate();
-      dockHandle.setHidden(panelRows(panel, DOCK_WIDTH, dockOpts()).length === 0);
       dockTui?.requestRender();
-    } catch { /* 浮层失败不阻断 */ }
+    } catch { /* widget 失败不阻断 */ }
   };
 
   const openPanel = async (c: PiCtx): Promise<void> => {
@@ -309,6 +306,22 @@ export default function (pi: ExtensionAPI) {
     try {
       await c.ui.custom<undefined>((tui, theme, kb, done) => {
         let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
+        // 点外关闭: pi overlay 的鼠标只分发 bounds 内事件, 面板外点击进不了组件 → 监听原始 SGR 鼠标 press,
+        // 落在面板渲染区(居中, 宽=render width, 高=渲染行数)之外 → 吞掉并关闭面板
+        const unsubOutside = c.ui?.onTerminalInput?.((data: string) => {
+          const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(data);
+          if (!m || m[4] !== "M" || Number(m[1]) !== 0) return undefined;   // 只看左键 press
+          const x = Number(m[2]) - 1, y = Number(m[3]) - 1;   // SGR 1-based → 0-based 屏幕坐标
+          const term = tui.terminal as { cols?: number; rows?: number } | undefined;
+          const cols = term?.cols ?? 0, rows = term?.rows ?? 0;
+          const w = cacheW > 0 ? cacheW : 0, h = cache?.length ?? 0;
+          if (!w || !h || !cols || !rows) return undefined;
+          const col = Math.floor((cols - w) / 2), row = Math.max(1, Math.floor((rows - h) / 2));   // anchor center + margin 1 近似
+          const outside = x < col || x >= col + w || y < row || y >= row + h;
+          if (!outside) return undefined;
+          done(undefined);
+          return { consume: true };
+        });
         return {
           // 面板打开期间宿主每帧也调 render: 缓存键 = (宽度, 高度上限); 按键/翻页/改优先级后失效
           render: (width: number) => {
@@ -339,6 +352,7 @@ export default function (pi: ExtensionAPI) {
             cache = undefined;
             tui.requestRender();
           },
+          dispose: () => { try { unsubOutside?.(); } catch { /* 卸载失败不阻断 */ } },
         };
       }, {
         overlay: true,
@@ -371,9 +385,10 @@ export default function (pi: ExtensionAPI) {
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
-    try { dockHandle?.hide?.(); } catch { /* 已被宿主 resetExtensionUI 移除 */ }
+    try { c.ui?.setWidget?.("carliber-dock", undefined); } catch { /* 已被宿主 resetExtensionUI 清除 */ }
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear();
     autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";
+    thinkLangRemind = false;
     pendingCompact = false;
     compactInstructions = undefined;
     lastHandoffAt = 0;
@@ -481,6 +496,9 @@ export default function (pi: ExtensionAPI) {
       });
       if (e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-context"] = ctxText;
     } catch { /* 注入失败不阻断 */ }
+    // 思考语言守护: 规则常驻 + 上轮英文思考一次性提醒(独立 section, 无条件每 run 注入)
+    if (e.systemPromptOptions?.sections) e.systemPromptOptions.sections["carliber-think-lang"] = buildThinkLangSection(thinkLangRemind);
+    thinkLangRemind = false;
     refreshStatus(c);
     refreshTaskUi(c);
   });
@@ -599,6 +617,9 @@ export default function (pi: ExtensionAPI) {
     try {
       const text = (msg.content as Array<{ type?: string; text?: string }>).filter((b) => b?.type === "text").map((b) => String(b.text ?? "")).join(" ").replace(/\s+/g, " ").trim();
       if (text) { lastAssistantText = text; recordMaterial(state.sessionKey, state.cwd, { assistantMsg: text }); }
+      // 英文思考检测(ThinkingContent 块): 任一条 assistant 消息思考为英文 → 下轮注入提醒
+      const think = (msg.content as Array<{ type?: string; thinking?: string }>).filter((b) => b?.type === "thinking").map((b) => String(b.thinking ?? "")).join(" ").replace(/\s+/g, " ").trim();
+      if (think && isMostlyEnglish(think)) thinkLangRemind = true;
     } catch { /* 素材失败不阻断 */ }
   });
 
