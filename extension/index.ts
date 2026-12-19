@@ -332,6 +332,18 @@ export default function (pi: ExtensionAPI) {
             return cache;
           },
           invalidate: () => { cache = undefined; },
+          // 鼠标: 点任务行 → 同步选中+切展开(panelClick); 滚轮 → 翻页(panelScroll); 空白处 → 吞掉(面板内不穿透)。点外关闭在 onTerminalInput(SGR)那层。
+          handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
+            if (e.type === "wheel") {
+              if (!panelScroll(panel, "dlg", (e.wheelDelta ?? 0) * WHEEL_LINES)) return undefined;
+              cache = undefined;
+              return { handled: true, render: true };
+            }
+            if (e.type !== "click" || e.button !== "left") return e.type === "press" && e.button === "left" ? { handled: true, render: false } : undefined;
+            const hit = panelClick(panel, cacheW > 0 ? cacheW : DIALOG_WIDTH, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null, pid: process.pid }, "dlg", e.y);
+            if (typeof hit === "number") { cache = undefined; tui.requestRender(); return { handled: true, render: true }; }
+            return { handled: true, render: false };
+          },
           handleInput: (data: string) => {
             if (kb.matches(data, "tui.select.cancel")) { done(undefined); return; }
             const act: PanelAct | null =

@@ -253,8 +253,8 @@ t("最小化: 点该行 → \"restore\"; 对话框模式无最小化", P.panelCl
 sM.min = false;
 t("恢复: 回到多行完整布局", dock(sM).rows.length === dock(P.newPanelState()).rows.length);
 const sM2 = P.newPanelState(); sM2.min = true;
-t("最小化: 有库任务但无本会话接手 → 自动回落完整布局(不卡成空框)", (() => { const s = P.newPanelState(); s.min = true; const v = P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); const full = P.panelView(P.newPanelState(), P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); return v.rows.length === full.rows.length && v.rows.length > 1; })());
-t("最小化: 任务归档后 min 自动恢复(框不消失)", (() => { const s = P.newPanelState(); s.min = true; const n1 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; const closed = T.executeTaskAction({ action: "done", id: mId }, ctx); const n2 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; return /已归档/.test(closed) && n1 === 1 && n2 > 1; })());
+t("空态: 有库任务但无本会话接手 → 恒一行空态(不落回完整多行布局)", (() => { const s = P.newPanelState(); s.min = true; const v = P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); return v.rows.length === 1 && /▢/.test(flats(v.rows)[0]) && /排队 \d+|无进行中/.test(flats(v.rows)[0]); })());
+t("空态: 任务归档后无本会话接手 → 一行空态(▢ 开头)", (() => { const s = P.newPanelState(); s.min = true; const n1 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; const closed = T.executeTaskAction({ action: "done", id: mId }, ctx); const s2 = P.newPanelState(); s2.min = true; const n2 = P.panelView(s2, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; return /已归档/.test(closed) && n1 === 1 && n2 === 1 && /▢/.test(flats(P.panelView(s2, P.DOCK_WIDTH, oDock, "dock", 100).rows)[0]); })());
 
 // ---------- 会话项目显示: dock 最小化行(顶行收起后的唯一入口) ----------
 T.executeTaskAction({ action: "add", title: "会话项目最小化任务", steps: ["甲"], when: "now" }, ctx);
