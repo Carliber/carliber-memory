@@ -50,10 +50,11 @@ t("overlay 尺寸: 宽按终端百分比 + 最小列数", P.DOCK_OVERLAY_SIZE.wi
 {
   const st = P.newPanelState();
   const v = dock(st);
-  t("无任务: 全量行 [] / 视图 [] / 滚动状态归零", P.panelRows(st, P.DOCK_WIDTH, { interactive: false }).length === 0 && v.rows.length === 0 && st.scroll.dock.viewport === 0 && st.scroll.dock.max === 0);
+  t("无任务: 全量行 [] / 视图占位一行(不再空) / 滚动状态归零", P.panelRows(st, P.DOCK_WIDTH, { interactive: false }).length === 0 && v.rows.length === 1 && st.scroll.dock.viewport === 0 && st.scroll.dock.max === 0);
   const g = P.panelView(st, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", 100);
-  t("无任务: 对话框一行「无任务 0/0 无步骤」; dock 空态也一行「无任务 0/0 无步骤」(点击可开面板)", g.rows.length === 1 && flats(g.rows)[0].includes("无任务 0/0 无步骤")
-    && (() => { const d = P.panelView(P.newPanelState(), P.DOCK_WIDTH, { interactive: false, key }, "dock", 100); return d.rows.length === 1 && flats(d.rows)[0].includes("无任务 0/0 无步骤"); })(), flats(g.rows)[0] ?? "(空)");
+  t("无任务: 对话框一行「无任务 0/0 无步骤」; dock 空态也一行(点击可开面板: panelClick y=0 → restore)", g.rows.length === 1 && flats(g.rows)[0].includes("无任务 0/0 无步骤")
+    && (() => { const d = P.panelView(P.newPanelState(), P.DOCK_WIDTH, { interactive: false, key }, "dock", 100); return d.rows.length === 1 && flats(d.rows)[0].includes("无任务 0/0 无步骤"); })()
+    && P.panelClick(P.newPanelState(), P.DOCK_WIDTH, { interactive: false, key }, "dock", 0) === "restore", flats(g.rows)[0] ?? "(空)");
 }
 
 // ---------- 建任务: T1 active(3 步) + T2 queued ----------
