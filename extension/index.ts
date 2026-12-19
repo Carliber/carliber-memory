@@ -303,10 +303,11 @@ export default function (pi: ExtensionAPI) {
     if (panelOpen || !c.hasUI || !c.ui?.custom || !state) return;
     const { sessionKey, cwd } = state;
     panelOpen = true;
+    // overlayHandle 须在 custom() 两个参数(factory 与 options.onHandle)共同的作用域声明: 声在 factory 体内时 options.onHandle 够不到 → ReferenceError(pi 进程崩溃)
+    let overlayHandle: { getBounds?: () => { row: number; col: number; width: number; height: number } | undefined } | undefined;
     try {
       await c.ui.custom<undefined>((tui, theme, kb, done) => {
         let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
-        let overlayHandle: { getBounds?: () => { row: number; col: number; width: number; height: number } | undefined } | undefined;
         // 点外关闭: onTerminalInput 收原始 SGR 左键 press, 用 overlay 真实 bounds(getBounds, 含 50%/minWidth/margin 实际布局)判定落点在面板外 → 吞掉并关闭;
         // 不手算居中坐标(与 pi 实际布局错位时会永远误判在面板内, 点外关不掉)
         const unsubOutside = c.ui?.onTerminalInput?.((data: string) => {
