@@ -23,6 +23,8 @@ export interface DetectorState {
 
 export interface SessionState {
   sessionKey: string; cwd: string; scope: string;
+  /** 当前项目(任务语境, 会话变量, 不从 cwd 推; 与 scope 字段来源不同): 本会话进行中任务的项目, 无则 null */
+  projectId: number | null;
   injectedCount: Record<string, number>;
   deferred: Array<[string, string]>;
   runSegments: number;
@@ -40,7 +42,7 @@ export interface SessionState {
 
 export function newSessionState(sessionKey: string, cwd: string, scope: string): SessionState {
   return {
-    sessionKey, cwd, scope,
+    sessionKey, cwd, scope, projectId: null,
     injectedCount: {}, deferred: [], runSegments: 0,
     turnActions: [], recentActions: [], turnHits: [], hitTriggers: {},
     lastUserMessage: "", correctionThisRun: false,

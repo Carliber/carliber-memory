@@ -313,6 +313,47 @@ t("A18b: counter 事件瘦身 — 无 prev/after 全量快照, 保留 field/delt
   return !!ctr && !("prev" in ctr.payload) && !("after" in ctr.payload) && ctr.payload.field === "hit" && ctr.payload.delta === 1;
 })());
 
+// ---- 任务未收口提醒: 快照 / 比较 / 文案(纯函数; 接线在宿主 agent_end) ----
+const snapCtx = { key: "kSnap", cwd: "/tmp/work/proj-a" };
+const snapMsg = T.executeTaskAction({ action: "add", title: "快照任务", steps: ["a", "b", "c"], when: "now" }, snapCtx);
+const snapId = Number(/T(\d+)/.exec(snapMsg)?.[1]);
+const s0 = T.sessionTaskSnap("kSnap");
+t("sessionTaskSnap: 本会话接手的进行中任务快照(id/status/done/total/next/title)", s0.length === 1 && s0[0].id === snapId && s0[0].status === "active" && s0[0].done === 0 && s0[0].total === 3 && s0[0].next === "a" && s0[0].title === "快照任务", JSON.stringify(s0));
+t("sessionTaskSnap: 没接手的会话 → []", T.sessionTaskSnap("nobody").length === 0);
+const reminded = new Set<number>();
+t("taskStaleMessage: 本 run 没用工具 → 不提醒", T.taskStaleMessage(s0, T.sessionTaskSnap("kSnap"), 0, reminded) === null && reminded.size === 0);
+const stale1 = T.taskStaleMessage(s0, T.sessionTaskSnap("kSnap"), 5, reminded);
+t("taskStaleMessage: 用了工具但任务没变 → 提醒(T 号/进度/下一步/task step)并记已提醒", !!stale1 && stale1.includes(`T${snapId}`) && stale1.includes("[0/3]") && stale1.includes("下一步: a") && /task (step|done)/.test(stale1) && reminded.has(snapId), stale1 ?? "null");
+t("taskStaleMessage: 同一任务本会话第二次不再提醒", T.taskStaleMessage(s0, T.sessionTaskSnap("kSnap"), 9, reminded) === null);
+T.executeTaskAction({ action: "step", id: snapId, stepDone: 1 }, snapCtx);
+t("taskStaleMessage: 本 run 划了步(快照变了) → 不提醒", T.taskStaleMessage(s0, T.sessionTaskSnap("kSnap"), 3, new Set()) === null);
+const s1 = T.sessionTaskSnap("kSnap");
+T.executeTaskAction({ action: "update", id: snapId, title: "快照任务改名" }, snapCtx);
+t("taskStaleMessage: 只改标题(updated_at 变)也算有变更 → 不提醒", T.taskStaleMessage(s1, T.sessionTaskSnap("kSnap"), 3, new Set()) === null);
+const s2 = T.sessionTaskSnap("kSnap");
+T.executeTaskAction({ action: "done", id: snapId }, snapCtx);
+t("taskStaleMessage: 任务已归档(after 里没了) → 不提醒", T.taskStaleMessage(s2, T.sessionTaskSnap("kSnap"), 3, new Set()) === null);
+t("taskStaleMessage: 会话没接手任务 → 不提醒", T.taskStaleMessage([], [], 3, new Set()) === null && T.taskStaleMessage(undefined, [], 3, new Set()) === null);
+
+// ---- 会话当前项目 + 排序上下文(当前项目是会话变量, 不读 cwd) ----
+const pidSort = SC.upsertProject("sort-proj", { paths: ["/tmp/work/sort-proj"] });
+SC.upsertProject("sort-other", { paths: ["/tmp/work/sort-other"] });
+const kS = { key: "kSort", cwd: "/tmp/work/sort-proj/sub" };   // cwd 在 sort-proj 下, 但当前项目不从 cwd 推
+t("sessionProject: 会话没有进行中任务 → null(无项目), 即使 cwd 在项目目录下", T.sessionProject("kSort") === null);
+T.executeTaskAction({ action: "add", title: "排序-当前项目排队", when: "later", project: "sort-proj" }, kS);
+T.executeTaskAction({ action: "add", title: "排序-其他项目进行中", when: "now", project: "sort-other" }, { key: "kOther", cwd: "/tmp/x" });
+T.executeTaskAction({ action: "add", title: "排序-无项目排队", when: "later" }, kS);
+t("listTasks 不带上下文: 有项目的任务排在无项目之前", (() => { const rows = T.listTasks(undefined, false); const lastProj = rows.map((x) => x.projectId).lastIndexOf(pidSort); const firstNone = rows.findIndex((x) => x.projectId === null); return firstNone > lastProj; })());
+const mMine = T.executeTaskAction({ action: "add", title: "排序-本会话进行中", when: "now", project: "sort-proj" }, kS);
+const mineId = Number(/T(\d+)/.exec(mMine)?.[1]);
+t("sessionProject: 本会话进行中任务的项目 = 当前项目", /立即进行中/.test(mMine) && T.sessionProject("kSort") === pidSort, mMine);
+const ordered = T.listTasks(undefined, false, { key: "kSort", projectId: pidSort }).map((x) => x.title);
+const oi = (title: string) => ordered.indexOf(title);
+t("listTasks 排序: 本会话进行中置顶 → 当前项目任务 → 其他项目 → 无项目", oi("排序-本会话进行中") === 0 && oi("排序-当前项目排队") < oi("排序-其他项目进行中") && oi("排序-其他项目进行中") < oi("排序-无项目排队"), JSON.stringify(ordered.filter((x) => x.startsWith("排序-"))));
+t("listTasks 传 key 且不传 projectId: 仅本会话置顶, 无当前项目优先", (() => { const rows = T.listTasks(undefined, false, { key: "kSort" }).map((x) => x.title); return rows[0] === "排序-本会话进行中" && rows.indexOf("排序-其他项目进行中") < rows.indexOf("排序-当前项目排队"); })());
+T.executeTaskAction({ action: "suspend", id: mineId }, kS);
+t("suspend 后本会话无进行中 → 当前项目回到 null", T.sessionProject("kSort") === null);
+
 console.log(`\nrecords: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
 console.log("ALL PASS");

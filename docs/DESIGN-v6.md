@@ -462,6 +462,8 @@ interface Handoff {
 * 两层: 项目 → 任务(无项目任务 project_id=NULL)。
 * 每项目进行中 ≤1; 其余排队; 排队按 `priority DESC, id ASC`(priority 1..9 默认 1)。
 * 每会话同时进行 ≤1: `add when=now` / `continue` 时本会话已有进行中任务则拒绝, 先 `suspend` 或 `done` 当前任务(面板里只有本会话接手的任务高亮)。
+* 会话当前项目(会话变量, 不从 cwd 推): = 本会话进行中任务的项目, 无进行中 → 无; 列表排序 本会话进行中置顶 → 当前项目 → 其他项目 → 无项目; 非当前项目的任务行带 [项目名] 标识。
+* 任务未收口提醒: run 内用过工具但本会话进行中任务快照未变 → agent_end 注入一次(每任务每会话 1 次)。dock 可点顶行最小化成右上一行(本会话任务摘要)。
 * 任务=checklist(steps 一次性拆原子); `add when=now` 顶替原进行中(原任务带进度回排队); 每项目 ≤1。
 * 本会话 `continue` 才可 `step`; 全部划完自动归档; 每项目/本会话状态在台账段与 widget 显示。
 * `done(id, learned?, outcome?)`: 归档写 diary(同 task_id 合并) + `learned`(≤60 字)→ fact(scope=项目) + `outcome` 补写 diary。

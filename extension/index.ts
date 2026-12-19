@@ -27,7 +27,7 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, taskCountsText } from "./core/tasks.ts";
+import { executeTaskAction, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, type TaskSnap } from "./core/tasks.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
@@ -51,6 +51,10 @@ let dockHandle: OverlayHandleLike | undefined;
 let dockTui: { requestRender: () => void } | undefined;
 let dockComp: CompLike | undefined;
 let panelOpen = false;
+// 任务未收口提醒: run 开始时的任务快照 + 本 run 工具调用数 + 已提醒过的任务(每任务每会话一次)
+let runStartSnap: TaskSnap[] | undefined;
+let runToolCalls = 0;
+const remindedTasks = new Set<number>();
 // 终端行数: 由 dock 的 visible(tw, th) 回调每帧更新(宿主每个渲染周期都调); 40 = 未知时的常见值
 let termRows = 40;
 let compactInstructions: string | undefined;
@@ -204,7 +208,7 @@ export default function (pi: ExtensionAPI) {
   // ---- 任务浮层(dock: 常驻右上, nonCapturing 不抢键盘) + /tasks 对话框: 行结构在 core/panel.ts, 这里只着色+接线 ----
   const paint = (rows: Seg[][], theme: ThemeLike): string[] =>
     rows.map((row) => row.map((s) => (s.t ? theme.fg(s.c, s.t) : "")).join(""));
-  const dockOpts = () => ({ interactive: false as const, key: dockKey });
+  const dockOpts = () => ({ interactive: false as const, key: dockKey, projectId: state?.projectId ?? null });
 
   const openDock = (c: PiCtx): void => {
     if (dockHandle || !c.ui?.custom) return;
@@ -234,6 +238,7 @@ export default function (pi: ExtensionAPI) {
           if (e.button !== "left") return undefined;
           const hit = panelClick(panel, cacheW > 0 ? cacheW : DOCK_WIDTH, dockOpts(), "dock", e.y);
           if (hit === "panel") { void openPanel(c); return { handled: true, render: false }; }
+          if (hit === "min" || hit === "restore") { panel.min = hit === "min"; cache = undefined; return { handled: true, render: true }; }
           if (hit == null) return { handled: true, render: false };
           cache = undefined;
           return { handled: true, render: true };
@@ -246,6 +251,11 @@ export default function (pi: ExtensionAPI) {
       overlayOptions: { anchor: "top-right", ...DOCK_OVERLAY_SIZE, margin: 1, nonCapturing: true, visible: (tw: number, th: number) => { termRows = th; return tw >= DOCK_MIN_TERM_COLS; } },
       onHandle: (h) => { dockHandle = h; refreshTaskUi(c); },
     }).then(() => { dockHandle = undefined; dockTui = undefined; dockComp = undefined; });
+  };
+
+  /** 任务动作后同步会话当前项目(本会话进行中任务的项目; 无进行中 → null) */
+  const syncSessionProject = (): void => {
+    if (state) state.projectId = sessionProject(state.sessionKey);
   };
 
   const refreshTaskUi = (c: PiCtx | undefined): void => {
@@ -271,7 +281,7 @@ export default function (pi: ExtensionAPI) {
             const maxRows = dialogMaxRows(termRows);
             if (!cache || cacheW !== width || cacheRows !== maxRows) {
               cacheW = width; cacheRows = maxRows;
-              cache = paint(panelView(panel, width, { interactive: true, key: sessionKey }, "dlg", maxRows).rows, theme);
+              cache = paint(panelView(panel, width, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null }, "dlg", maxRows).rows, theme);
             }
             return cache;
           },
@@ -314,7 +324,7 @@ export default function (pi: ExtensionAPI) {
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
     try { dockHandle?.hide?.(); } catch { /* 已被宿主 resetExtensionUI 移除 */ }
-    panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false;
+    panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear();
     pendingCompact = false;
     compactInstructions = undefined;
     lastHandoffAt = 0;
@@ -394,6 +404,8 @@ export default function (pi: ExtensionAPI) {
       } catch (err) { try { logAction(st.scope, "load_fail", `预取失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     }
     st.runSegments = 0;
+    runStartSnap = sessionTaskSnap(st.sessionKey);
+    runToolCalls = 0;
     let res: OpenSectionResult | null = null;
     try {
       res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd });
@@ -436,6 +448,7 @@ export default function (pi: ExtensionAPI) {
     const e = event as { toolName: string; args?: unknown };
     if (!state) return;
     const st = state;
+    runToolCalls++;
     const r = observeToolStart(st, e.toolName, e.args ?? {});
     if (r.artifact) { try { recordMaterial(st.sessionKey, st.cwd, { artifact: r.artifact }); } catch { /* 忽略 */ } }
   });
@@ -511,6 +524,7 @@ export default function (pi: ExtensionAPI) {
     if (!state) return;
     const st = state;
     const c = ctx as unknown as PiCtx | undefined;
+    syncSessionProject();   // 任务可能经命令/其他通道变更: 每轮结束同步会话当前项目(排序用)
     refreshStatus(c);
     refreshTaskUi(c);
     const due = collectEnd(st);
@@ -520,6 +534,9 @@ export default function (pi: ExtensionAPI) {
     }
     st.lastRunInjected = [...st.runInjected];
     st.runInjected = [];
+    // 任务未收口提醒(判定在 core/tasks.ts): 本 run 用了工具但本会话进行中任务原样未动 → 注入一次
+    const stale = taskStaleMessage(runStartSnap, sessionTaskSnap(st.sessionKey), runToolCalls, remindedTasks);
+    if (stale) { try { pi.sendMessage({ customType: "carliber-memory", content: stale, display: true, details: {} }); } catch { /* 忽略 */ } }
     if (Date.now() - lastHandoffAt > HANDOFF_IDLE_MS) {
       lastHandoffAt = Date.now();
       void settleSession(st.sessionKey, st.cwd, { final: false }).catch(() => { /* 下次 */ });
@@ -541,7 +558,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "task",
     label: "Task Ledger",
-    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序); 一个会话同时只进行 1 个(add when=now/continue 被拒时, 先 suspend 或 done 当前任务)。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal,priority) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
+    description: "项目任务台账(跨会话持久; 项目→任务两层)。每项目进行中最多 1 个, 其余排队(按 priority 降序); 一个会话同时只进行 1 个(add when=now/continue 被拒时, 先 suspend 或 done 当前任务)。列表排序: 本会话进行中置顶 → 当前项目 → 其他项目 → 无项目。任务=checklist:建任务时步骤一次性生成,接手后逐步划掉,全部划完自动归档。action: add(title,goal,steps,when,project?,priority?) | continue(id) 本会话接手 | step(id,stepDone) 划掉第 N 步 | suspend(id) 挂起回排队(解除本会话接手, 不消灭任务) | update(id,title,goal,priority) | move(id,to) 改归属 | done(id,learned?,outcome?) 完成归档(learned=本任务学到的可长期记住的一句话,可选) | cancel(id 或数组) 作废 | list(project?)",
     parameters: Type.Object({
       action: StringEnum(["add", "continue", "step", "suspend", "update", "move", "done", "cancel", "list"] as const, { description: "动作" }),
       title: Type.Optional(Type.String({ description: "add/update: 任务标题" })),
@@ -562,6 +579,7 @@ export default function (pi: ExtensionAPI) {
       const key = state?.sessionKey ?? "ephemeral";
       const wm = c?.model?.id ?? writerModel();
       const text = executeTaskAction(params, { key, cwd, writerModel: wm });
+      syncSessionProject();
       refreshTaskUi(c);
       return { content: [{ type: "text", text }], details: {} };
     },

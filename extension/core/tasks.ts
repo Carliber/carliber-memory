@@ -37,11 +37,26 @@ function rank(status: string): number {
   return 2;
 }
 
-export function listTasks(pid?: number | null, all = false): Task[] {
+/** 列表排序上下文: 当前项目(会话变量, 不从 cwd 推) + 会话 key(本会话接手的任务置顶) */
+export interface ListOpts { key?: string; projectId?: number | null }
+
+/** 会话的当前项目: 本会话接手的进行中任务的项目; 无进行中 → null(无项目)。是会话级变量, 与 cwd 无关 */
+export function sessionProject(key: string): number | null {
+  const mine = sessionCurrentTasks(key).find((t) => t.status === "active");
+  return mine?.projectId ?? null;
+}
+
+export function listTasks(pid?: number | null, all = false, o: ListOpts = {}): Task[] {
+  const cur = o.projectId ?? null;
+  const mine = (t: Task): boolean => !!o.key && t.status === "active" && t.sessionKeys.includes(o.key);
+  const projRank = (t: Task): number => (cur != null && t.projectId === cur ? 0 : t.projectId != null ? 1 : 2);
   const tasks = listRecs("task").map(recToTask)
     .filter((t) => pid === undefined || t.projectId === pid)
     .filter((t) => all || t.status === "active" || t.status === "queued");
-  return tasks.sort((a, b) => rank(a.status) - rank(b.status)
+  return tasks.sort((a, b) =>
+    (Number(mine(b)) - Number(mine(a)))                    // 1. 本会话接手的进行中置顶
+    || (projRank(a) - projRank(b))                        // 2. 当前项目 → 其他项目 → 无项目
+    || (rank(a.status) - rank(b.status))                  // 3. 进行中 → 排队
     || (a.status === "queued" ? (b.priority - a.priority) || (a.id - b.id) : a.status === "active" ? a.id - b.id : b.id - a.id));
 }
 
@@ -74,6 +89,33 @@ export function sessionCurrentTasks(key: string): Task[] {
 
 export function sessionHasTask(key: string): boolean {
   return sessionCurrentTasks(key).length > 0;
+}
+
+/** 进行中任务快照: 判断一个 run 里台账有没有动 */
+export interface TaskSnap { id: number; status: string; done: number; total: number; updated: string | null; title: string; next: string | null }
+export function sessionTaskSnap(key: string): TaskSnap[] {
+  return sessionCurrentTasks(key).filter((t) => t.status === "active").map((t) => ({
+    id: t.id, status: t.status, done: t.steps.filter((s) => s.done).length, total: t.steps.length,
+    updated: t.updated_at ?? t.created_at, title: t.title, next: t.steps.find((s) => !s.done)?.text ?? null,
+  }));
+}
+/** 快照比较键: 状态/进度/标题/下一步/更新时间(updated_at 毫秒级, 同毫秒内的改动靠前面几项兜住) */
+const snapKey = (s: TaskSnap): string => `${s.status}|${s.done}/${s.total}|${s.title}|${s.next ?? ""}|${s.updated}`;
+/**
+ * run 结束判定: 本 run 用过工具 且 本会话接手的进行中任务原样未动 → 提醒文案; 否则 null
+ * reminded = 已提醒过的任务 id(调用方持有): 每任务每会话只提醒一次, 防注入→再跑→再注入的循环
+ */
+export function taskStaleMessage(before: TaskSnap[] | undefined, after: TaskSnap[], toolCalls: number, reminded: Set<number>): string | null {
+  if (!before?.length || toolCalls <= 0) return null;
+  const now = new Map(after.map((s) => [s.id, s]));
+  const stale = before.filter((b) => now.has(b.id) && snapKey(now.get(b.id)!) === snapKey(b) && !reminded.has(b.id));
+  if (!stale.length) return null;
+  for (const s of stale) reminded.add(s.id);
+  return [
+    `[任务未收口] 本轮用了 ${toolCalls} 次工具, 但本会话接手的任务没有变化:`,
+    ...stale.map((s) => `  T${s.id} ${s.title} [${s.done}/${s.total}]${s.next ? ` 下一步: ${s.next}` : ""}`),
+    "工作已完成 → task step / task done; 未完成 → 继续; 不需要动 → 忽略(本任务本会话只提醒一次)",
+  ].join("\n");
 }
 
 /** 会话级限制: 一个会话同时只进行 1 个任务; 返回本会话正在进行的任务(排除 excludeId 自己) */

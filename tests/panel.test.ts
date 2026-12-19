@@ -13,6 +13,7 @@ process.env.CARLIBER_PI_SESSIONS_DIR = join(process.env.CARLIBER_STATE_DIR, "pi-
 
 const T = await import("../extension/core/tasks.ts");
 const P = await import("../extension/core/panel.ts");
+const SC = await import("../extension/core/scope.ts");
 
 let pass = 0; let fail = 0;
 function t(name: string, ok: boolean, extra = "") {
@@ -109,7 +110,8 @@ t("高亮: dock 里非本会话 active 任务的 标题/进度/步骤 行只有 
 const g5 = flats(dlg(s5).rows); const j5 = g5.findIndex((l) => l.includes(`T${oId} `));
 const g5rows = dlg(s5).rows;
 t("高亮: 对话框里非本会话任务行同样只有 dim/muted", j5 > 0 && dark(g5rows.slice(j5, j5 + 2)), JSON.stringify(g5rows.slice(j5, j5 + 2)));
-t("高亮: 本会话 active 任务保留 accent(▣/T 号/▓) + text(标题)", d5[1].includes(`▣ T${id1} `) && v5.rows[1].some((s) => s.c === "accent") && v5.rows[1].some((s) => s.c === "text") && v5.rows[2].some((s) => s.c === "accent" && s.t.includes("▓")));
+const v5b = v5.rows; const iMine = flats(v5b).findIndex((l) => l.includes(`▣ T${id1} `));
+t("高亮: 本会话 active 任务保留 accent(▣/T 号/▓) + text(标题)", iMine > 0 && v5b[iMine].some((s) => s.c === "accent") && v5b[iMine].some((s) => s.c === "text") && v5b[iMine + 1].some((s) => s.c === "accent" && s.t.includes("▓")));
 
 // ---------- 视口滚动: 内容超过高度上限 ----------
 for (let i = 0; i < 20; i++) T.executeTaskAction({ action: "add", title: `批量 ${i}`, when: "later" }, ctx);
@@ -138,7 +140,7 @@ const oDock = { interactive: false as const, key };
 const s3 = P.newPanelState();
 let r3 = dock(s3).rows.length;
 t("click 越界(y<0 / y>行数) → null", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", -1) === null && P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", r3) === null);
-t("click 顶行(框线) → null, 不改展开集", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", 0) === null && s3.expanded.size === 0);
+t("click 顶行(框线) → \"min\"(收起), 不改展开集", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", 0) === "min" && s3.expanded.size === 0);
 const dlgBottom = dlg(s3).rows.length - 1;
 t("click dock 底行(/tasks 面板) → \"panel\"", P.panelClick(s3, P.DOCK_WIDTH, oDock, "dock", r3 - 1) === "panel", `r3=${r3} vp=${s3.scroll.dock.viewport}`);
 t("click 对话框底行 → null(与渲染同宽)", P.panelClick(s3, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", dlgBottom) === null, `y=${dlgBottom} vp=${s3.scroll.dlg.viewport}`);
@@ -218,6 +220,39 @@ const vV = dock(sV, 10);
 t("展开滚入: 前提 — 到底后视口最后一行是带步骤的排队任务标题", vV.owner[8] === qId, JSON.stringify(vV.owner));
 P.panelClick(sV, P.DOCK_WIDTH, oDock, "dock", 8);
 { const v = dock(sV, 10); t("展开滚入: 点击后该任务的步骤行出现在视口内(末行在视口最后一行)", v.owner[8] === qId && flats(v.rows)[8].includes("排队步骤乙") && flats(v.rows)[7].includes("排队步骤甲"), JSON.stringify(flats(v.rows).slice(5, 9))); }
+
+// ---------- 项目标识 + 排序上下文(当前项目是会话变量, 不读 cwd) ----------
+const pidP = SC.upsertProject("panel-proj", { paths: ["/tmp/panel"] });
+T.executeTaskAction({ action: "add", title: "面板项目任务", steps: ["x"], when: "later", project: "panel-proj" }, ctx);
+const oPlain = { interactive: false as const, key };
+const oProj = { interactive: false as const, key, projectId: pidP };
+const pos = (o: typeof oPlain, title: string) => { const r = flats(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, o)); const i = r.findIndex((l) => l.includes(title)); return i < 0 ? r.findIndex((l) => l.includes(title.slice(0, 5))) : i; };   // 标题可能折行, 找不到时用前缀
+const dP = flats(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain));
+const hP = dP.findIndex((l) => l.includes("面板项目任"));
+const titleJ = dP.slice(hP, hP + 3).map((l) => l.slice(2, -2).replace(/· 排队.*$/, "").replace(/ /g, "")).join("");
+t("项目标识: 有项目的任务行带 [项目名] 且在标题前(标题折行仍完整, 无 …)", hP >= 0 && dP[hP].includes("[panel-proj] ") && dP[hP].indexOf("[panel-proj]") < dP[hP].indexOf("面板项目任") && titleJ.includes("面板项目任务") && !dP.slice(hP, hP + 3).some((l) => l.includes("…")), dP.slice(hP, hP + 3).join(" | "));
+t("项目标识: 无项目的任务行没有项目标识", dP.filter((l) => /[▣▫] /.test(l) && !l.includes("面板项目任") && !/^\|[ ]*务/.test(l)).every((l) => !/\[(?!\d+\/\d+\])[^\]]*\]/.test(l)), JSON.stringify(dP.slice(1, 5)));
+t("排序: 不传当前项目 → 有项目(排队)仍在无项目(进行中)之前(既有口径: 项目>状态)", pos(oPlain, "多步任务") > pos(oPlain, "面板项目任") && pos(oPlain, "别的会话的任务") > pos(oPlain, "面板项目任"), `${pos(oPlain, "面板项目任")} vs ${pos(oPlain, "多步任务")}/${pos(oPlain, "别的会话的任务")}`);
+t("排序: 传当前项目 → 当前项目任务排到其他项目进行中之前", pos(oProj, "面板项目任务") < pos(oProj, "多步任务") && pos(oProj, "面板项目任务") < pos(oProj, "别的会话的任务"), `${pos(oProj, "面板项目任务")} vs ${pos(oProj, "多步任务")}/${pos(oProj, "别的会话的任务")}`);
+t("排序+项目标识: 行宽不变", widths(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj), P.DOCK_WIDTH));
+
+// ---------- 最小化: 点 dock 顶行 → 收成右上一行; 再点恢复 ----------
+const mAdd = T.executeTaskAction({ action: "add", title: "最小化任务", steps: ["甲", "乙", "丙"], when: "now" }, ctx);
+const mId = Number(/T(\d+)/.exec(mAdd)?.[1]);
+T.executeTaskAction({ action: "step", id: mId, stepDone: 1 }, ctx);
+const sM = P.newPanelState();
+const vM = dock(sM);
+t("最小化: 正常态点顶行 → \"min\", 其他不变(仍可点任务行)", P.panelClick(sM, P.DOCK_WIDTH, oDock, "dock", 0) === "min" && (() => { const sX = P.newPanelState(); return P.panelClick(sX, P.DOCK_WIDTH, oDock, "dock", 1) !== "min"; })());
+sM.min = true;
+const mRows = flats(dock(sM).rows);
+t("最小化: 单行, 含 进行中任务摘要(▣ T 号/标题/计数/百分比), 行宽==DOCK_WIDTH", mRows.length === 1 && mRows[0].includes(`▣ T${mId}`) && mRows[0].includes("最小化任务") && mRows[0].includes("[1/3]") && mRows[0].includes("33%") && P.dispWidth(mRows[0]) === P.DOCK_WIDTH, JSON.stringify(mRows));
+t("最小化: 单行不含框线/底行/排队任务/步骤", !mRows[0].includes("╭") && !mRows[0].includes("╰") && !mRows[0].includes("排队") && !mRows[0].includes("解包"));
+t("最小化: 点该行 → \"restore\"; 对话框模式无最小化", P.panelClick(sM, P.DOCK_WIDTH, oDock, "dock", 0) === "restore" && (() => { const s = P.newPanelState(); s.min = true; const g = P.panelView(s, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", 100).rows; return g.length > 1; })());
+sM.min = false;
+t("恢复: 回到多行完整布局", dock(sM).rows.length === dock(P.newPanelState()).rows.length);
+const sM2 = P.newPanelState(); sM2.min = true;
+t("最小化: 无任务仍无行(hide 逻辑不变)", P.panelView(sM2, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100).rows.length === 0);
+t("最小化: 有库任务但无本会话接手 → 无行(最小化行=正在执行的任务)", (() => { const s = P.newPanelState(); s.min = true; return P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100).rows.length === 0; })());
 
 console.log(`=== panel: pass=${pass} fail=${fail} ===`);
 process.exit(fail ? 1 : 0);

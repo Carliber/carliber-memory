@@ -4,17 +4,17 @@
  * 三层: wrapText 折行 → layout 全量行(不截断不折叠) → panelView 视口切片(顶底行固定, 内容区滚动+滚动条)
  * 点击/滚轮/键位都在视口坐标上工作; 宽高上限由宿主按终端尺寸传入, 窗口变了按新尺寸重算
  */
-import { executeTaskAction, listTasks, type Task, type TaskCtx } from "./tasks.ts";
+import { executeTaskAction, listTasks, projectSlugOf, type Task, type TaskCtx } from "./tasks.ts";
 
 export type SegTok = "accent" | "success" | "muted" | "dim" | "warning" | "text";
 export interface Seg { t: string; c: SegTok }
 /** 某一处的滚动状态: offset 当前偏移(内容行) / max 最大偏移(0=不超高) / viewport 内容区行数 */
 export interface PanelScroll { offset: number; max: number; viewport: number }
-/** 会话态: 展开集(任务 id) + 对话框选中下标(listTasks 顺序) + dock / 对话框各自的滚动状态 */
-export interface PanelState { expanded: Set<number>; selected: number; scroll: { dock: PanelScroll; dlg: PanelScroll } }
+/** 会话态: 展开集(任务 id) + 对话框选中下标(listTasks 顺序) + dock / 对话框各自的滚动状态 + dock 最小化(收成右上一行) */
+export interface PanelState { expanded: Set<number>; selected: number; scroll: { dock: PanelScroll; dlg: PanelScroll }; min: boolean }
 export type PanelPlace = "dock" | "dlg";
 export type PanelAct = "up" | "down" | "expand" | "collapse" | "toggle" | "step" | "page-up" | "page-down" | "prio-up" | "prio-down";
-export interface PanelOpts { interactive: boolean; key?: string }
+export interface PanelOpts { interactive: boolean; key?: string; projectId?: number | null }
 
 // ---- 尺寸口径(宽高都按终端比例; 宿主 overlayOptions 的百分比与此处常量同源) ----
 /** dock 宽 = 终端宽 × 40%, 不窄于 48 列; 对话框宽 = 终端宽 × 50%, 不窄于 64 列 */
@@ -139,9 +139,10 @@ function taskRows(t: Task, i: number, st: PanelState, w: number, o: PanelOpts, q
   const rows: Seg[][] = [];
   const total = t.steps.length, done = t.steps.filter((s) => s.done).length;
   const queued = t.status === "queued";
+  const proj = t.projectId != null && o.projectId !== t.projectId ? [seg(`[${projectSlugOf(t.projectId)}] `, "muted")] : [];   // 当前项目的任务不标(它已经排在前)
   const head = queued
-    ? [sel, seg("▫ ", "dim"), seg(`T${t.id} `, "muted")]
-    : [sel, seg("▣ ", mine ? "accent" : "dim"), seg(`T${t.id} `, mine ? "accent" : "dim")];
+    ? [sel, seg("▫ ", "dim"), ...proj, seg(`T${t.id} `, "muted")]
+    : [sel, seg("▣ ", mine ? "accent" : "dim"), ...proj, seg(`T${t.id} `, mine ? "accent" : "dim")];
   const tail = queued
     ? [seg(" · 排队", "dim"), seg(` #${queueNo ?? "?"}`, "muted"), seg(` p${t.priority}`, "dim")]
     : total ? [seg(" ", mine ? "text" : "muted"), seg(`[${done}/${total}]`, "muted")] : [];
@@ -164,7 +165,7 @@ function taskRows(t: Task, i: number, st: PanelState, w: number, o: PanelOpts, q
 interface Layout { rows: Seg[][]; owner: (number | null)[]; ids: number[]; range: Map<number, [number, number]> }
 /** 全量布局(不截断不折叠): 行 + 每行归属的任务 id(框线为 null) + 任务顺序 + 每个任务的 [起始行, 行数) */
 function layout(st: PanelState, w: number, o: PanelOpts): Layout {
-  const tasks = listTasks(undefined, false);
+  const tasks = listTasks(undefined, false, { key: o.key, projectId: o.projectId });
   if (!tasks.length) return { rows: [], owner: [], ids: [], range: new Map() };
   const rows: Seg[][] = [framed(seg("╭─ ", "dim"), [seg(`任务 ${tasks.length}`, "accent"), seg(" ", "dim")], seg("─╮", "dim"), "─", w)];
   const owner: (number | null)[] = [null];
@@ -201,6 +202,17 @@ function withScrollbar(row: Seg[], on: boolean): Seg[] {
 export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelPlace, maxRows: number): PanelView {
   const L = layout(st, w, o);
   if (!L.rows.length) { st.scroll[place] = { offset: 0, max: 0, viewport: 0 }; return { rows: [], owner: [] }; }
+  // dock 最小化: 收成右上一行(本会话接手的进行中任务; 无则无行。点击恢复)。对话框无最小化。
+  if (place === "dock" && st.min) {
+    st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
+    const t = listTasks(undefined, false, { key: o.key, projectId: o.projectId })
+      .find((x) => x.status === "active" && o.key && x.sessionKeys.includes(o.key));
+    if (!t) return { rows: [], owner: [] };
+    const total = t.steps.length, done = t.steps.filter((s) => s.done).length;
+    const cnt = total ? [seg(` [${done}/${total}]`, "muted"), seg(` ${Math.round((done / total) * 100)}%`, "muted")] : [];
+    const row = content([seg("▣ ", "accent"), seg(`T${t.id} `, "accent"), seg(cut(t.title, w - 8 - sw(cnt)), "text"), ...cnt], w);
+    return { rows: [row], owner: [t.id] };
+  }
   const contentRows = L.rows.length - 2;
   const viewport = Math.max(1, maxRows - 2);
   const max = Math.max(0, contentRows - viewport);
@@ -231,18 +243,20 @@ export function panelScroll(st: PanelState, place: PanelPlace, delta: number): b
   return true;
 }
 
-export type PanelHit = number | "panel" | null;
+export type PanelHit = number | "panel" | "min" | "restore" | null;
 /**
  * 鼠标点击(视口内行号 y, 0 起; 须渲染过, panelView 已记录视口):
- * 任务行 → 切换展开并返回任务 id; dock 底行 → "panel"; 框线/越界 → null
+ * 任务行 → 切换展开并返回任务 id; dock 底行 → "panel"; dock 顶行 → "min"; dock 最小化行 → "restore"; 其余 → null
  */
 export function panelClick(st: PanelState, w: number, o: PanelOpts, place: PanelPlace, y: number): PanelHit {
   const L = layout(st, w, o);
   if (!L.rows.length || !Number.isInteger(y) || y < 0) return null;
+  if (place === "dock" && st.min) return y === 0 ? "restore" : null;
   const sc = st.scroll[place];
   const viewport = sc.viewport > 0 ? sc.viewport : Math.max(0, L.rows.length - 2);
   const shown = Math.min(viewport, L.rows.length - 2);   // 实际显示的内容行数(内容不足视口时更少)
   if (y > shown + 1) return null;
+  if (place === "dock" && y === 0) return "min";
   if (y === 0) return null;
   if (y === shown + 1) return o.interactive ? null : "panel";
   const id = L.owner[y + sc.offset] ?? null;
@@ -259,7 +273,7 @@ export function panelClick(st: PanelState, w: number, o: PanelOpts, place: Panel
 
 export function newPanelState(): PanelState {
   const zero = (): PanelScroll => ({ offset: 0, max: 0, viewport: 0 });
-  return { expanded: new Set(), selected: 0, scroll: { dock: zero(), dlg: zero() } };
+  return { expanded: new Set(), selected: 0, scroll: { dock: zero(), dlg: zero() }, min: false };
 }
 
 /** 对话框键位动作; step = 划掉选中任务的下一步; prio-up/down = 改排队任务的优先级(都写库); 返回提示文案或 null */
