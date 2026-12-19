@@ -65,6 +65,24 @@ for (const s of NO) t(`isContinueAsk 反例: ${s.slice(0, 18) || "(空)"}`, !A.i
 // ---- 常量 ----
 t("连续上限为 20", A.AUTONOMY_MAX_CHAIN === 20);
 
+// ---- 思考语言守护 ----
+t("THINK_ZH_RULE 逐字保留原 APPEND_SYSTEM.md", A.THINK_ZH_RULE === "思考过程必须全程使用简体中文,技术名词/代码/命令可保留原文。");
+const EN = [
+  "I need to check the task ledger first, then find out which session owns T14 and why the display shows it as active.",
+  "The user wants me to merge the plugin into the memory system and detect English thinking to inject a reminder.",
+];
+for (const s of EN) t(`isMostlyEnglish 正例(英文思考): ${s.slice(0, 20)}...`, A.isMostlyEnglish(s));
+const ZH = [
+  "",
+  "我先查任务台账, 看看 T14 的 owner 是哪个会话。",
+  "改 core/autonomy.ts 后接线 index.ts, 共 5 处。Let me check the file ownership first.",
+  "Error: no such column: extra. 查 PRAGMA table_info 再取 payload。",
+  "Done.",
+];
+for (const s of ZH) t(`isMostlyEnglish 反例: ${s.slice(0, 20) || "(空)"}`, !A.isMostlyEnglish(s));
+t("提醒段=规则+追加", A.buildThinkLangSection(true) === A.THINK_ZH_RULE + "\n检测到上轮思考为英文: 思考请全程使用简体中文,技术名词/代码/命令可保留原文。");
+t("常态段=纯规则", A.buildThinkLangSection(false) === A.THINK_ZH_RULE);
+
 // ---- 开关持久化 round-trip ----
 t("默认关", A.getAutonomy() === false);
 A.setAutonomy(true);

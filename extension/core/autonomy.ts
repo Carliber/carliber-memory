@@ -2,6 +2,7 @@
  * core/autonomy.ts — 自主模式内核: 开关持久化(meta kv) + 「是否继续」问句判定 + 连续链上限
  * 宿主层(index.ts)只接线: 右下角浮层切换、agent_settled 时检测最后一条 assistant 文本注入「继续」。
  * 判定是中文模式匹配近似(误触发代价=一次多余 run), 连续上限兜底防失控。
+ * 另含思考语言守护(原 APPEND_SYSTEM.md 合并): 中文思考规则注入 + 英文思考检测。
  */
 import { metaGet, metaSet } from "./store.ts";
 
@@ -57,6 +58,21 @@ export function autonomyPrompt(kind: "ask" | "idle"): string {
   return kind === "ask"
     ? `${AUTONOMY_TAG} 继续, 无需再询问确认。${tail}`
     : `${AUTONOMY_TAG} 继续: 直接动手执行上述内容(需要就用工具做), 不要停下等确认。${tail}`;
+}
+
+/** 中文思考规则(原 ~/.pi/agent/APPEND_SYSTEM.md 合并入本扩展) */
+export const THINK_ZH_RULE = "思考过程必须全程使用简体中文,技术名词/代码/命令可保留原文。";
+
+/** 注入段: 规则常驻; remindEnglish=上轮检测到英文思考, 追加一次性提醒 */
+export function buildThinkLangSection(remindEnglish: boolean): string {
+  return remindEnglish ? `${THINK_ZH_RULE}\n检测到上轮思考为英文: 思考请全程使用简体中文,技术名词/代码/命令可保留原文。` : THINK_ZH_RULE;
+}
+
+/** assistant 思考文本是否基本是英文: 几乎无中文(cjk<8)且英文叙述够长(≥80 字母); 短片段不判(思考里代码/名词引用是常态) */
+export function isMostlyEnglish(text: string): boolean {
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
+  return cjk < 8 && latin >= 80;
 }
 
 export function getAutonomy(): boolean {
