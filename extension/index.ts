@@ -306,19 +306,17 @@ export default function (pi: ExtensionAPI) {
     try {
       await c.ui.custom<undefined>((tui, theme, kb, done) => {
         let cache: string[] | undefined; let cacheW = -1; let cacheRows = -1;
-        // 点外关闭: pi overlay 的鼠标只分发 bounds 内事件, 面板外点击进不了组件 → 监听原始 SGR 鼠标 press,
-        // 落在面板渲染区(居中, 宽=render width, 高=渲染行数)之外 → 吞掉并关闭面板
+        let overlayHandle: { getBounds?: () => { row: number; col: number; width: number; height: number } | undefined } | undefined;
+        // 点外关闭: onTerminalInput 收原始 SGR 左键 press, 用 overlay 真实 bounds(getBounds, 含 50%/minWidth/margin 实际布局)判定落点在面板外 → 吞掉并关闭;
+        // 不手算居中坐标(与 pi 实际布局错位时会永远误判在面板内, 点外关不掉)
         const unsubOutside = c.ui?.onTerminalInput?.((data: string) => {
           const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(data);
           if (!m || m[4] !== "M" || Number(m[1]) !== 0) return undefined;   // 只看左键 press
           const x = Number(m[2]) - 1, y = Number(m[3]) - 1;   // SGR 1-based → 0-based 屏幕坐标
-          const term = tui.terminal as { columns?: number; rows?: number } | undefined;
-          const cols = term?.columns ?? 0, rows = term?.rows ?? 0;
-          const w = cacheW > 0 ? cacheW : 0, h = cache?.length ?? 0;
-          if (!w || !h || !cols || !rows) return undefined;
-          const col = Math.floor((cols - w) / 2), row = Math.max(1, Math.floor((rows - h) / 2));   // anchor center + margin 1 近似
-          const outside = x < col || x >= col + w || y < row || y >= row + h;
-          if (!outside) return undefined;
+          const b = overlayHandle?.getBounds?.();
+          if (!b) return undefined;
+          const inside = x >= b.col && x < b.col + b.width && y >= b.row && y < b.row + b.height;
+          if (inside) return undefined;
           done(undefined);
           return { consume: true };
         });
@@ -336,9 +334,10 @@ export default function (pi: ExtensionAPI) {
           // 鼠标: 点任务行 → 同步选中+切展开(panelClick); 滚轮 → 翻页(panelScroll); 空白处 → 吞掉(面板内不穿透)。点外关闭在 onTerminalInput(SGR)那层。
           handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
             if (e.type === "wheel") {
-              if (!panelScroll(panel, "dlg", (e.wheelDelta ?? 0) * WHEEL_LINES)) return undefined;
+              // 面板打开期间滚轮一律归面板: 无内容可滚也吞掉, 不透传给底下对话(否则视觉焦点在面板, 动的却是整体)
+              const moved = panelScroll(panel, "dlg", (e.wheelDelta ?? 0) * WHEEL_LINES);
               cache = undefined;
-              return { handled: true, render: true };
+              return { handled: true, render: moved };
             }
             if (e.type !== "click" || e.button !== "left") return e.type === "press" && e.button === "left" ? { handled: true, render: false } : undefined;
             const hit = panelClick(panel, cacheW > 0 ? cacheW : DIALOG_WIDTH, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null, pid: process.pid }, "dlg", e.y);
@@ -364,11 +363,12 @@ export default function (pi: ExtensionAPI) {
             cache = undefined;
             tui.requestRender();
           },
-          dispose: () => { try { unsubOutside?.(); } catch { /* 卸载失败不阻断 */ } },
+          dispose: () => { try { unsubOutside?.(); } catch { /* 卸载失败不阻断 */ } overlayHandle = undefined; },
         };
       }, {
         overlay: true,
         overlayOptions: { anchor: "center", ...DIALOG_OVERLAY_SIZE, margin: 1, maxHeight: "70%" },
+        onHandle: (h) => { overlayHandle = h; },
         blocked: { kind: "question", message: "任务面板" },
       });
     } finally { panelOpen = false; }
