@@ -27,7 +27,7 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, reclaimDeadOwners, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, type TaskSnap } from "./core/tasks.ts";
+import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, type TaskSnap } from "./core/tasks.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
@@ -40,8 +40,7 @@ import {
   addContextNote, listContextNotes, removeContextNote, clearContextNotes, renderContextSection,
 } from "./core/context.ts";
 import {
-  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, getAutonomy, setAutonomy,
-  buildThinkLangSection, isMostlyEnglish,
+  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, buildThinkLangSection, compactResumePrompt, getAutonomy, isMostlyEnglish, setAutonomy,
 } from "./core/autonomy.ts";
 
 const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
@@ -417,6 +416,15 @@ export default function (pi: ExtensionAPI) {
     state.compacting = false;
     state.runSegments = 0;
     refreshStatus(ctx as unknown as PiCtx);
+    // 压缩恢复(修「压缩完罢工」): 本会话有进行中任务 → 注入续跑锚(任务号/进度/当前步骤), 模型不停在摘要上; 无任务不注入
+    try {
+      const mine = sessionCurrentTasks(state.sessionKey, process.pid).find((t) => t.status === "active");
+      if (mine) {
+        pi.sendMessage({ customType: "carliber-memory", content: compactResumePrompt(mine), display: true, details: { compactResume: true } });
+        const total = mine.steps.length; const done = mine.steps.filter((s) => s.done).length;
+        try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩完成: 已注入任务恢复指令 T${mine.id} [${done}/${total}]`, "info"); } catch { /* 忽略 */ }
+      }
+    } catch { /* 恢复注入失败不阻断 */ }
   });
   pi.on("session_compact_failed", async (event, ctx) => {
     if (state) state.compacting = false;

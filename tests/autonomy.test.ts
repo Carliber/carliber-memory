@@ -83,6 +83,10 @@ for (const s of ZH) t(`isMostlyEnglish 反例: ${s.slice(0, 20) || "(空)"}`, !A
 t("提醒段=规则+追加", A.buildThinkLangSection(true) === A.THINK_ZH_RULE + "\n检测到上轮思考为英文: 思考请全程使用简体中文,技术名词/代码/命令可保留原文。");
 t("常态段=纯规则", A.buildThinkLangSection(false) === A.THINK_ZH_RULE);
 
+// ---- 压缩恢复(T18) ----
+t("compactResumePrompt: 含任务号/标题/进度/当前步骤", A.compactResumePrompt({ id: 15, title: "合并中文思考", steps: [{ text: "甲", done: true }, { text: "乙", done: false }, { text: "丙", done: false }] }).includes("T15 合并中文思考 [1/3]") && A.compactResumePrompt({ id: 15, title: "合并中文思考", steps: [{ text: "甲", done: true }, { text: "乙", done: false }, { text: "丙", done: false }] }).includes("当前步骤: 乙"));
+t("compactResumePrompt: 全部步骤完成时无当前步骤段", !A.compactResumePrompt({ id: 3, title: "X", steps: [{ text: "a", done: true }] }).includes("当前步骤"));
+
 // ---- 开关持久化 round-trip ----
 t("默认关", A.getAutonomy() === false);
 A.setAutonomy(true);

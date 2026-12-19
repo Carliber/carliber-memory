@@ -75,6 +75,14 @@ export function isMostlyEnglish(text: string): boolean {
   return cjk < 8 && latin >= 80;
 }
 
+/** 压缩恢复注入文案: 有进行中任务时给模型续跑锚(任务号/标题/进度/当前步骤), 防压缩完停在摘要上罢工 */
+export function compactResumePrompt(t: { id: number; title: string; steps: Array<{ text: string; done: boolean }> }): string {
+  const total = t.steps.length;
+  const done = t.steps.filter((s) => s.done).length;
+  const cur = t.steps.find((s) => !s.done);
+  return `[压缩恢复] 上下文已压缩, 压缩前的工作未完成, 继续执行: T${t.id} ${t.title} [${done}/${total}]${cur ? ` — 当前步骤: ${cur.text}` : ""}。用 recall/任务台账取上下文细节, 不要停在摘要上, 也不要重新已完成的工作。`;
+}
+
 export function getAutonomy(): boolean {
   try { return metaGet("autonomy:on") === "1"; } catch { return false; }
 }
