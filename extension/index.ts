@@ -149,11 +149,8 @@ export default function (pi: ExtensionAPI) {
     } catch { return "ctx ?"; }
   };
 
-  /** footer 右下角自主模式状态字: 绿=开 红=关(每帧重算, toggle 后经 toast 重染即变) */
-  const autonomyFooterTag = (theme: ThemeLike, modelRight: string): string => {
-    const tag = theme.fg(autonomyOn ? "success" : "error", "自主");
-    return modelRight ? `${tag}${theme.fg("dim", ` · ${modelRight}`)}` : tag;
-  };
+  /** footer 右上自主模式状态字(输入栏上方第一行右端): 绿=开 红=关(每帧重算, toggle 后经 toast 重染即变); 点击切换 */
+  const autonomyFooterTag = (theme: ThemeLike): string => theme.fg(autonomyOn ? "success" : "error", "自主");
 
   const refreshStatus = (ctx: PiCtx | undefined): void => {
     try {
@@ -183,7 +180,8 @@ export default function (pi: ExtensionAPI) {
     const branch = fd.getGitBranch?.() ?? null;
     const sname = ctx.sessionManager?.getSessionName?.();
     const left1 = `${pwd}${branch ? ` (${branch})` : ""}${sname ? ` • ${sname}` : ""}`;
-    const line1 = fitLR(dim(left1), dim(taskCountsText()), width);
+    // line1 右端: 自主模式状态字(原任务计数已删——输入栏上方 dock 恒一行已显示任务, 不重复)
+    const line1 = fitLR(dim(left1), autonomyFooterTag(theme), width);
     const statuses = fd.getExtensionStatuses?.();
     const segs: string[] = [];
     const ctxTxt = statuses?.get("ctx") ?? "";
@@ -202,10 +200,10 @@ export default function (pi: ExtensionAPI) {
     if (modelId && (fd.getAvailableProviderCount?.() ?? 1) > 1 && ctx.model?.provider) {
       modelRight = `(${ctx.model.provider}) ${modelRight}`;
     }
-    const right2 = autonomyFooterTag(theme, modelRight);
+    const right2 = modelRight;
     const line2 = fitLR(left2, right2, width);
-    // 「自主」tag 在 line2 右端: 起始列 = width - 右串宽(点击命中判定用)
-    const tagX = width - visibleWidth(right2);
+    // 「自主」tag 在 line1 右端: 起始列 = width - tag 实测宽(点击命中判定用)
+    const tagX = width - visibleWidth(autonomyFooterTag(theme));
     return { lines: [line1, line2], tagX };
   };
 
@@ -227,9 +225,9 @@ export default function (pi: ExtensionAPI) {
               return r.lines;
             } catch { tagX = -1; return []; }
           },
-          // 点击 line2 右端「自主」两字(宽 4 列, 容忍 ±1 列)切换; 宿主 Container 按行分发鼠标给 footer 组件
+          // 点击 line1 右端「自主」两字(宽 4 列, 容忍 ±1 列)切换; 宿主 Container 按行分发鼠标给 footer 组件
           handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
-            if (e.type !== "click" || e.button !== "left" || e.y !== 1 || tagX < 0) return undefined;
+            if (e.type !== "click" || e.button !== "left" || e.y !== 0 || tagX < 0) return undefined;
             if (e.x < tagX - 1 || e.x > tagX + 5) return undefined;
             toggleAutonomy(ctx);
             try { tui.requestRender(); } catch { /* 忽略 */ }
