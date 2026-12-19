@@ -51,6 +51,8 @@ t("overlay 尺寸: 宽按终端百分比 + 最小列数", P.DOCK_OVERLAY_SIZE.wi
   const st = P.newPanelState();
   const v = dock(st);
   t("无任务: 全量行 [] / 视图 [] / 滚动状态归零", P.panelRows(st, P.DOCK_WIDTH, { interactive: false }).length === 0 && v.rows.length === 0 && st.scroll.dock.viewport === 0 && st.scroll.dock.max === 0);
+  const g = P.panelView(st, P.DIALOG_WIDTH, { interactive: true, key }, "dlg", 100);
+  t("对话框无任务: 一行「无任务 0/0 无步骤」不空白; dock 无任务 0 行消失", g.rows.length === 1 && flats(g.rows)[0].includes("无任务 0/0 无步骤"), flats(g.rows)[0] ?? "(空)");
 }
 
 // ---------- 建任务: T1 active(3 步) + T2 queued ----------
@@ -253,8 +255,8 @@ t("最小化: 点该行 → \"restore\"; 对话框模式无最小化", P.panelCl
 sM.min = false;
 t("恢复: 回到多行完整布局", dock(sM).rows.length === dock(P.newPanelState()).rows.length);
 const sM2 = P.newPanelState(); sM2.min = true;
-t("空态: 有库任务但无本会话接手 → 恒一行空态(不落回完整多行布局)", (() => { const s = P.newPanelState(); s.min = true; const v = P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); return v.rows.length === 1 && /▢/.test(flats(v.rows)[0]) && /排队 \d+|无进行中/.test(flats(v.rows)[0]); })());
-t("空态: 任务归档后无本会话接手 → 一行空态(▢ 开头)", (() => { const s = P.newPanelState(); s.min = true; const n1 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; const closed = T.executeTaskAction({ action: "done", id: mId }, ctx); const s2 = P.newPanelState(); s2.min = true; const n2 = P.panelView(s2, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; return /已归档/.test(closed) && n1 === 1 && n2 === 1 && /▢/.test(flats(P.panelView(s2, P.DOCK_WIDTH, oDock, "dock", 100).rows)[0]); })());
+t("空态: 有库任务但无本会话接手 → dock 0 行消失(输入栏上方干净)", (() => { const s = P.newPanelState(); s.min = true; const v = P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobody2" }, "dock", 100); return v.rows.length === 0; })());
+t("空态: 任务归档后无本会话接手 → dock 0 行消失", (() => { const s = P.newPanelState(); s.min = true; const n1 = P.panelView(s, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; const closed = T.executeTaskAction({ action: "done", id: mId }, ctx); const s2 = P.newPanelState(); s2.min = true; const n2 = P.panelView(s2, P.DOCK_WIDTH, oDock, "dock", 100).rows.length; return /已归档/.test(closed) && n1 === 1 && n2 === 0; })());
 
 // ---------- 会话项目显示: dock 最小化行(顶行收起后的唯一入口) ----------
 T.executeTaskAction({ action: "add", title: "会话项目最小化任务", steps: ["甲"], when: "now" }, ctx);

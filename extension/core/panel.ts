@@ -203,8 +203,13 @@ function withScrollbar(row: Seg[], on: boolean): Seg[] {
  */
 export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelPlace, maxRows: number): PanelView {
   const L = layout(st, w, o);
-  if (!L.rows.length) { st.scroll[place] = { offset: 0, max: 0, viewport: 0 }; return { rows: [], owner: [] }; }
-  // dock 恒一行(输入栏上方): 本会话接手的进行中任务摘要; 无进行中 → 空态一行(不落回完整多行布局——aboveEditor 位置整块面板会糊住输入区)。点击一行开居中面板。对话框无最小化。
+  if (!L.rows.length) {
+    st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
+    // 面板(对话框)无任务: 一行「无任务 0/0 无步骤」(仿任务行格式); dock 无任务 0 行消失
+    if (place === "dlg") return { rows: [content([seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
+    return { rows: [], owner: [] };
+  }
+  // dock 恒一行(输入栏上方): 本会话接手的进行中任务摘要; 无进行中 → 0 行消失(输入栏上方干净, 面板里写「无任务」)。点击一行开居中面板。对话框无最小化。
   if (place === "dock" && st.min) {
     const t = listTasks(undefined, false, { key: o.key, projectId: o.projectId })
       .find((x) => x.status === "active" && ((o.key && x.sessionKeys.includes(o.key)) || (o.pid != null && x.ownerPid === o.pid)));
@@ -218,11 +223,8 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
       const row = content([seg("▣ ", "accent"), seg(`T${t.id} `, "accent"), ...proj, seg(cut(t.title, Math.max(10, w - 10 - sw(cnt) - sw(proj) - sw(step))), "text"), ...step, ...cnt], w);
       return { rows: [row], owner: [t.id] };
     }
-    // 空态也恒一行: 排队数/全部收工 + 提示点击(命中判定 panelClick min 态 y=0 → restore)
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
-    const queued = listTasks(undefined, false, { key: o.key, projectId: o.projectId }).filter((x) => x.status === "queued").length;
-    const tip = queued > 0 ? `排队 ${queued} · 点击开任务面板` : "无进行中任务 · 点击开面板";
-    return { rows: [content([seg("▢ ", "dim"), seg(tip, "muted")], w)], owner: [null] };
+    return { rows: [], owner: [] };
   }
   const contentRows = L.rows.length - 2;
   const viewport = Math.max(1, maxRows - 2);
