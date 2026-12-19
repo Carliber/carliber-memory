@@ -27,7 +27,7 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, type TaskSnap } from "./core/tasks.ts";
+import { executeTaskAction, reclaimDeadOwners, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, type TaskSnap } from "./core/tasks.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
@@ -39,6 +39,9 @@ import { registerMemoryCommands } from "./core/texts.ts";
 import {
   addContextNote, listContextNotes, removeContextNote, clearContextNotes, renderContextSection,
 } from "./core/context.ts";
+import {
+  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, getAutonomy, setAutonomy,
+} from "./core/autonomy.ts";
 
 const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
 const HANDOFF_IDLE_MS = 10 * 60 * 1000;
@@ -58,6 +61,12 @@ const remindedTasks = new Set<number>();
 // 终端行数: 由 dock 的 visible(tw, th) 回调每帧更新(宿主每个渲染周期都调); 40 = 未知时的常见值
 let termRows = 40;
 let compactInstructions: string | undefined;
+// 自主模式(判定在 core/autonomy.ts): 右下角浮层开关 + 空闲时检测「是否继续」自动注入
+let autonomyOn = false;         // 开关态(session_start 从 meta 恢复, 点击浮层切换并持久化)
+let autoChain = 0;              // 连续自动继续次数(用户真实输入清零; 达 AUTONOMY_MAX_CHAIN 停)
+let autoBusy = false;           // 已注入等待新 run 开始: 同一空闲期不重复注入
+let chainNotified = false;      // 达上限只提醒一次
+let lastAssistantText = "";     // 最后一条 assistant 文本(message_end 持续刷新, settled 时用)
 
 function sessionKeyFromFile(file: string | null): string | null {
   if (!file) return null;
@@ -77,7 +86,7 @@ interface FooterDataLike {
   getAvailableProviderCount?: () => number;
   onBranchChange?: (cb: () => void) => () => void;
 }
-interface FooterComp { render: (width: number) => string[]; invalidate?: () => void; dispose?: () => void }
+interface FooterComp { render: (width: number) => string[]; invalidate?: () => void; dispose?: () => void; handleMouse?: (e: TuiMouseEvent) => TuiMouseEventResult | undefined }
 interface OverlayHandleLike { setHidden: (hidden: boolean) => void; hide?: () => void }
 interface CompLike { render: (width: number) => string[]; invalidate: () => void; handleInput?: (data: string) => void; handleMouse?: (e: TuiMouseEvent) => TuiMouseEventResult | undefined }
 interface CustomOptsLike {
@@ -139,6 +148,12 @@ export default function (pi: ExtensionAPI) {
     } catch { return "ctx ?"; }
   };
 
+  /** footer 右下角自主模式状态字: 绿=开 红=关(每帧重算, toggle 后经 toast 重染即变) */
+  const autonomyFooterTag = (theme: ThemeLike, modelRight: string): string => {
+    const tag = theme.fg(autonomyOn ? "success" : "error", "自主");
+    return modelRight ? `${tag}${theme.fg("dim", ` · ${modelRight}`)}` : tag;
+  };
+
   const refreshStatus = (ctx: PiCtx | undefined): void => {
     try {
       if (!ctx?.hasUI || !ctx.ui?.setStatus) return;
@@ -158,7 +173,7 @@ export default function (pi: ExtensionAPI) {
     return truncateToWidth(left, w);
   };
 
-  const footerLines = (ctx: PiCtx, theme: ThemeLike, fd: FooterDataLike, width: number): string[] => {
+  const footerLines = (ctx: PiCtx, theme: ThemeLike, fd: FooterDataLike, width: number): { lines: string[]; tagX: number } => {
     const dim = (s: string) => (s ? theme.fg("dim", s) : "");
     const cwdRaw = String(ctx.sessionManager?.getCwd?.() ?? ctx.cwd ?? "");
     const home = process.env.HOME || process.env.USERPROFILE || "";
@@ -186,8 +201,11 @@ export default function (pi: ExtensionAPI) {
     if (modelId && (fd.getAvailableProviderCount?.() ?? 1) > 1 && ctx.model?.provider) {
       modelRight = `(${ctx.model.provider}) ${modelRight}`;
     }
-    const line2 = fitLR(left2, dim(modelRight), width);
-    return [line1, line2];
+    const right2 = autonomyFooterTag(theme, modelRight);
+    const line2 = fitLR(left2, right2, width);
+    // 「自主」tag 在 line2 右端: 起始列 = width - 右串宽(点击命中判定用)
+    const tagX = width - visibleWidth(right2);
+    return { lines: [line1, line2], tagX };
   };
 
   const setupFooter = (ctx: PiCtx | undefined): void => {
@@ -196,10 +214,26 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.setFooter((tui, theme, fd) => {
         let unsub: (() => void) | undefined;
         try { unsub = fd.onBranchChange?.(() => tui.requestRender()); } catch { /* 忽略 */ }
+        // 「自主」tag 起始列缓存(render 每帧更新, handleMouse 用): -1 = 无 tag
+        let tagX = -1;
         return {
           dispose: () => { try { unsub?.(); } catch { /* 忽略 */ } },
           invalidate: () => {},
-          render: (width: number) => { try { return footerLines(ctx, theme, fd, width); } catch { return []; } },
+          render: (width: number) => {
+            try {
+              const r = footerLines(ctx, theme, fd, width);
+              tagX = r.tagX;
+              return r.lines;
+            } catch { tagX = -1; return []; }
+          },
+          // 点击 line2 右端「自主」两字(宽 4 列, 容忍 ±1 列)切换; 宿主 Container 按行分发鼠标给 footer 组件
+          handleMouse: (e: TuiMouseEvent): TuiMouseEventResult | undefined => {
+            if (e.type !== "click" || e.button !== "left" || e.y !== 1 || tagX < 0) return undefined;
+            if (e.x < tagX - 1 || e.x > tagX + 5) return undefined;
+            toggleAutonomy(ctx);
+            try { tui.requestRender(); } catch { /* 忽略 */ }
+            return { handled: true, render: true };
+          },
         };
       });
     } catch { /* footer 失败不阻断 */ }
@@ -208,7 +242,7 @@ export default function (pi: ExtensionAPI) {
   // ---- 任务浮层(dock: 常驻右上, nonCapturing 不抢键盘) + /tasks 对话框: 行结构在 core/panel.ts, 这里只着色+接线 ----
   const paint = (rows: Seg[][], theme: ThemeLike): string[] =>
     rows.map((row) => row.map((s) => (s.t ? theme.fg(s.c, s.t) : "")).join(""));
-  const dockOpts = () => ({ interactive: false as const, key: dockKey, projectId: state?.projectId ?? null });
+  const dockOpts = () => ({ interactive: false as const, key: dockKey, projectId: state?.projectId ?? null, pid: process.pid });
 
   const openDock = (c: PiCtx): void => {
     if (dockHandle || !c.ui?.custom) return;
@@ -255,7 +289,7 @@ export default function (pi: ExtensionAPI) {
 
   /** 任务动作后同步会话当前项目(本会话进行中任务的项目; 无进行中 → null) */
   const syncSessionProject = (): void => {
-    if (state) state.projectId = sessionProject(state.sessionKey);
+    if (state) state.projectId = sessionProject(state.sessionKey, process.pid);
   };
 
   const refreshTaskUi = (c: PiCtx | undefined): void => {
@@ -281,7 +315,7 @@ export default function (pi: ExtensionAPI) {
             const maxRows = dialogMaxRows(termRows);
             if (!cache || cacheW !== width || cacheRows !== maxRows) {
               cacheW = width; cacheRows = maxRows;
-              cache = paint(panelView(panel, width, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null }, "dlg", maxRows).rows, theme);
+              cache = paint(panelView(panel, width, { interactive: true, key: sessionKey, projectId: state?.projectId ?? null, pid: process.pid }, "dlg", maxRows).rows, theme);
             }
             return cache;
           },
@@ -300,7 +334,7 @@ export default function (pi: ExtensionAPI) {
               : matchesKey(data, "-") ? "prio-down"
               : kb.matches(data, "tui.select.confirm") ? "step" : null;
             if (!act) return;
-            const msg = panelAction(panel, act, { key: sessionKey, cwd, writerModel: writerModel() });
+            const msg = panelAction(panel, act, { key: sessionKey, cwd, writerModel: writerModel(), pid: process.pid });
             if (msg) c.ui?.notify?.(msg, "info");
             cache = undefined;
             tui.requestRender();
@@ -315,6 +349,20 @@ export default function (pi: ExtensionAPI) {
     refreshTaskUi(c);
   };
 
+  // ---- 自主模式(判定在 core/autonomy.ts): /autonomy 命令切换; footer 右下角红绿状态字 ----
+  const toggleAutonomy = (c: PiCtx | undefined): void => {
+    autonomyOn = !autonomyOn;
+    setAutonomy(autonomyOn);
+    try {
+      c?.ui?.notify?.(
+        autonomyOn
+          ? `自主模式 ON: 模型停下问「是否继续」或零工具光说不练时自动继续(连续上限 ${AUTONOMY_MAX_CHAIN} 次; /autonomy 关闭)`
+          : "自主模式 OFF",
+        "info",
+      );
+    } catch { /* 忽略 */ }
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     const c = ctx as unknown as PiCtx;
     const cwd = String(c.cwd ?? process.cwd());
@@ -325,11 +373,13 @@ export default function (pi: ExtensionAPI) {
     state = newSessionState(key, cwd, sc.scope);
     try { dockHandle?.hide?.(); } catch { /* 已被宿主 resetExtensionUI 移除 */ }
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear();
+    autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";
     pendingCompact = false;
     compactInstructions = undefined;
     lastHandoffAt = 0;
     sessionStartMs = Date.now();
     currentModel = c.model?.id;
+    try { reclaimDeadOwners({ key, pid: process.pid }); } catch { /* 回收失败不阻断 */ }
     try { ensureSession(key, cwd); } catch { /* 开账失败不阻断 */ }
     setupFooter(c);
     refreshStatus(c);
@@ -382,6 +432,7 @@ export default function (pi: ExtensionAPI) {
 
   // 每 run 开始: 用户消息处理 + 装载段(含衔接/常驻/推送) + 台账段
   pi.on("before_agent_start", async (event, ctx) => {
+    autoBusy = false; // 新 run 已开始, 注入去重 guard 使命完成
     const e = event as {
       messageType?: string; prompt?: string;
       systemPromptOptions?: { sections: Record<string, string> };
@@ -395,6 +446,8 @@ export default function (pi: ExtensionAPI) {
     }
     const st = state;
     if (e.messageType === "user" && e.prompt != null) {
+      // 自主模式计数: 自主注入的新 run 不清零(连续链); 用户真实输入清零
+      if (!e.prompt.startsWith(AUTONOMY_TAG)) { autoChain = 0; chainNotified = false; }
       observeUserMessage(st, e.prompt);
       try { recordMaterial(st.sessionKey, st.cwd, { userMsg: e.prompt }); } catch { /* 素材失败不阻断 */ }
       // v7 自动预取: 用户消息 → 关键词 → [记忆预取] 段(≤600)
@@ -404,11 +457,11 @@ export default function (pi: ExtensionAPI) {
       } catch (err) { try { logAction(st.scope, "load_fail", `预取失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     }
     st.runSegments = 0;
-    runStartSnap = sessionTaskSnap(st.sessionKey);
+    runStartSnap = sessionTaskSnap(st.sessionKey, process.pid);
     runToolCalls = 0;
     let res: OpenSectionResult | null = null;
     try {
-      res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd });
+      res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd, pid: process.pid });
     } catch (err) { res = null; try { logAction(st.scope, "load_fail", `装载段编译失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     if (res) {
       if (e.systemPromptOptions?.sections) {
@@ -430,6 +483,36 @@ export default function (pi: ExtensionAPI) {
     } catch { /* 注入失败不阻断 */ }
     refreshStatus(c);
     refreshTaskUi(c);
+  });
+
+  // 自主模式: 空闲时判定最后一条 assistant 文本(autoContinueDecision):
+  // ask=问「是否继续」→注入继续; idle=零工具光说不练→推一把; stop=完成汇报/等拍板/无活→留给用户。
+  // Esc 中止(aborted): 正常中止不自动续命, 半截文本作废。压缩期间不抢跑。
+  pi.on("agent_settled", async (event, ctx) => {
+    const aborted = (event as { aborted?: boolean }).aborted === true;
+    if (aborted) { lastAssistantText = ""; return; }
+    if (!autonomyOn || autoBusy || !state || pendingCompact || state.compacting) return;
+    if (autoChain >= AUTONOMY_MAX_CHAIN) {
+      if (!chainNotified) {
+        chainNotified = true;
+        try { (ctx as unknown as PiCtx).ui?.notify?.(`自主模式: 连续 ${AUTONOMY_MAX_CHAIN} 次自动继续未收敛, 已暂停; 发任意消息可重置`, "warning"); } catch { /* 忽略 */ }
+      }
+      return;
+    }
+    const text = lastAssistantText;
+    if (!text) return;
+    const decision = autoContinueDecision(text, runToolCalls === 0);
+    if (decision === "stop") return;
+    autoBusy = true;
+    autoChain++;
+    const why = decision === "ask" ? "模型在问是否继续" : "模型停下未干活(零工具)";
+    try { (ctx as unknown as PiCtx).ui?.notify?.(`自主模式: ${why}, 已自动继续 ×${autoChain}`, "info"); } catch { /* 忽略 */ }
+    try {
+      await pi.sendUserMessage(autonomyPrompt(decision), { deliverAs: "followUp" });
+    } catch (e) {
+      autoBusy = false;
+      try { (ctx as unknown as PiCtx).ui?.notify?.(`自主模式: 自动继续发送失败 ${String(e).slice(0, 60)}`, "error"); } catch { /* 忽略 */ }
+    }
   });
 
   // 硬闸: critical + hit 命中 -> block
@@ -515,7 +598,7 @@ export default function (pi: ExtensionAPI) {
     if (msg?.role !== "assistant" || !Array.isArray(msg.content)) return;
     try {
       const text = (msg.content as Array<{ type?: string; text?: string }>).filter((b) => b?.type === "text").map((b) => String(b.text ?? "")).join(" ").replace(/\s+/g, " ").trim();
-      if (text) recordMaterial(state.sessionKey, state.cwd, { assistantMsg: text });
+      if (text) { lastAssistantText = text; recordMaterial(state.sessionKey, state.cwd, { assistantMsg: text }); }
     } catch { /* 素材失败不阻断 */ }
   });
 
@@ -535,7 +618,7 @@ export default function (pi: ExtensionAPI) {
     st.lastRunInjected = [...st.runInjected];
     st.runInjected = [];
     // 任务未收口提醒(判定在 core/tasks.ts): 本 run 用了工具但本会话进行中任务原样未动 → 注入一次
-    const stale = taskStaleMessage(runStartSnap, sessionTaskSnap(st.sessionKey), runToolCalls, remindedTasks);
+    const stale = taskStaleMessage(runStartSnap, sessionTaskSnap(st.sessionKey, process.pid), runToolCalls, remindedTasks);
     if (stale) { try { pi.sendMessage({ customType: "carliber-memory", content: stale, display: true, details: {} }); } catch { /* 忽略 */ } }
     if (Date.now() - lastHandoffAt > HANDOFF_IDLE_MS) {
       lastHandoffAt = Date.now();
@@ -578,7 +661,7 @@ export default function (pi: ExtensionAPI) {
       const cwd = c?.cwd ?? state?.cwd ?? process.cwd();
       const key = state?.sessionKey ?? "ephemeral";
       const wm = c?.model?.id ?? writerModel();
-      const text = executeTaskAction(params, { key, cwd, writerModel: wm });
+      const text = executeTaskAction(params, { key, cwd, writerModel: wm, pid: process.pid });
       syncSessionProject();
       refreshTaskUi(c);
       return { content: [{ type: "text", text }], details: {} };
@@ -791,5 +874,10 @@ export default function (pi: ExtensionAPI) {
     getCwd: () => state?.cwd ?? process.cwd(),
     getScope: () => state?.scope ?? "none",
     openPanel: async (ctx) => { if (ctx) await openPanel(ctx as unknown as PiCtx); },
+  });
+
+  pi.registerCommand("autonomy", {
+    description: "carliber-memory: 切换自主模式(模型停下问继续/零工具光说不练时自动续; footer 右下角红绿状态字)",
+    handler: async (_args, ctx) => { toggleAutonomy(ctx as unknown as PiCtx); },
   });
 }
