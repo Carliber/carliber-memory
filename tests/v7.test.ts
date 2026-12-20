@@ -295,6 +295,23 @@ M.ingestLiveMessage(kPfSelf, { role: "user", text: "本会话的 t16PrefetchProb
 const pfT16 = PF.buildPrefetch("t16PrefetchProbe", { scope: "none", sessionKey: kPfSelf });
 t("T16: 预取含本会话+死会话对话, 活会话不注入", (pfT16 ?? "").includes("死会话的") && (pfT16 ?? "").includes("本会话的") && !(pfT16 ?? "").includes("活会话的"), JSON.stringify(pfT16));
 
+// T35 压缩恢复重设计: recentUserInputs 取本会话最近 n 条用户输入(时间正序/截断/去空白)
+{
+  const kT35 = "t35-recent-user";
+  M.ingestLiveMessage(kT35, { role: "user", text: "第一条用户输入 abc" });
+  M.ingestLiveMessage(kT35, { role: "assistant", text: "回复不算" });
+  M.ingestLiveMessage(kT35, { role: "user", text: "第二条用户输入 def " + "x".repeat(300) });
+  M.ingestLiveMessage(kT35, { role: "user", text: "第三条用户输入 ghi" });
+  const r = M.recentUserInputs(kT35, 2);
+  t("T35: recentUserInputs 取末尾 n 条时间正序+只取 user", r.length === 2 && r[0].startsWith("第二条") && r[1].startsWith("第三条") && !r.join("").includes("回复不算"), JSON.stringify(r));
+  t("T35: 单条截断到 200 字", r[0].length <= 200, `len=${r[0].length}`);
+  t("T35: 无记录返回空数组", M.recentUserInputs("t35-no-such").length === 0);
+  const A2 = await import("../extension/core/autonomy.ts");
+  const anchor = A2.compactUserInputsAnchor(["问 a", "改 b"], kT35);
+  t("T35: 用户输入锚含条目+查库方法(session_key/role)", anchor.includes("1. 问 a") && anchor.includes("2. 改 b") && anchor.includes("session_key") && anchor.includes("role='user'"), anchor.slice(0, 120));
+  t("T35: 空输入返回空串(不注空段)", A2.compactUserInputsAnchor([], kT35) === "");
+}
+
 console.log(`\nv7: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
 console.log("ALL PASS");

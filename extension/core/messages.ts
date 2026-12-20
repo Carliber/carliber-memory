@@ -216,6 +216,12 @@ function toMessageRow(r: Record<string, unknown>): MessageRow & { cwd: string | 
 }
 
 /** 按 id 取消息行(语义召回的对话原文补位用) */
+/** 本会话最近 n 条用户输入(时间正序, 压缩挤掉历史的恢复锚): 直查 messages 表 role='user', 按 seq 取末尾 n 条反转; 截断单条到 200 字 */
+export function recentUserInputs(key: string, n = 20): string[] {
+  const rows = getDb().prepare("SELECT text FROM messages WHERE session_key = ? AND role = 'user' AND text != '' ORDER BY seq DESC LIMIT ?").all(key, n) as unknown as Array<{ text: string }>;
+  return rows.reverse().map((r) => r.text.replace(/\s+/g, " ").trim().slice(0, 200));
+}
+
 export function messagesByIds(ids: number[]): Array<MessageRow & { cwd: string | null }> {
   if (!ids.length) return [];
   const rows = getDb().prepare(

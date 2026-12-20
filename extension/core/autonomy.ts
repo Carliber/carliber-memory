@@ -83,6 +83,13 @@ export function compactResumePrompt(t: { id: number; title: string; steps: Array
   return `[压缩恢复] 上下文已压缩, 压缩前的工作未完成, 继续执行: T${t.id} ${t.title} [${done}/${total}]${cur ? ` — 当前步骤: ${cur.text}` : ""}。用 recall/任务台账取上下文细节, 不要停在摘要上, 也不要重新已完成的工作。`;
 }
 
+/** 压缩后用户输入锚: 本会话最近 20 条用户输入(压缩挤掉的历史回注) + 查库方法(用户拍板: 告诉模型怎么查会话记录数据库) */
+export function compactUserInputsAnchor(userInputs: string[], selfKey: string): string {
+  if (!userInputs.length) return "";
+  const lines = userInputs.map((t, i) => `${i + 1}. ${t}`).join("\n");
+  return `\n[本会话最近 ${userInputs.length} 条用户输入 — 压缩挤掉的历史, 依此对齐用户意图]\n${lines}\n[查更多历史: recall 工具查对话原文; 或 sqlite 查 ~/.local/state/carliber-memory/memory.db 的 messages 表(WHERE session_key='${selfKey}' AND role='user' ORDER BY seq, 全量在库)]`;
+}
+
 export function getAutonomy(): boolean {
   try { return metaGet("autonomy:on") === "1"; } catch { return false; }
 }

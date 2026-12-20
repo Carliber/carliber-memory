@@ -36,12 +36,13 @@ import {
 } from "./core/panel.ts";
 import { searchAllAsync } from "./core/recall.ts";
 import { ensureSession, recordMaterial, settleSession, backfillStale } from "./core/handoff.ts";
+import { recentUserInputs } from "./core/messages.ts";
 import { registerMemoryCommands } from "./core/texts.ts";
 import {
   addContextNote, listContextNotes, removeContextNote, clearContextNotes, renderContextSection,
 } from "./core/context.ts";
 import {
-  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, buildThinkLangSection, compactResumePrompt, getAutonomy, isMostlyEnglish, setAutonomy,
+  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, buildThinkLangSection, compactResumePrompt, compactUserInputsAnchor, getAutonomy, isMostlyEnglish, setAutonomy,
 } from "./core/autonomy.ts";
 
 const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
@@ -439,27 +440,32 @@ export default function (pi: ExtensionAPI) {
     state.compacting = false;
     state.runSegments = 0;
     refreshStatus(ctx as unknown as PiCtx);
-    // 压缩恢复(修「压缩完罢工」): 本会话有进行中任务 → 注入续跑锚(任务号/进度/当前步骤);
-    // 自主模式 ON → 走 sendUserMessage(真用户消息, 直接驱动续跑); OFF → 素材注入(sendMessage, 打不打继续由用户说了算); 无任务不注入
+    // 压缩恢复(修「压缩完罢工」): 本会话有进行中任务 → 注入续跑锚(任务号/进度/当前步骤)+用户输入锚(最近 20 条+查库方法);
+    // 自主模式 ON → 走 sendUserMessage(真用户消息, 直接驱动续跑); OFF → 素材注入(sendMessage, 打不打继续由用户说了算); 无任务也注入用户输入锚
     try {
+      const anchorExtra = compactUserInputsAnchor(recentUserInputs(state.sessionKey, 20), state.sessionKey);
       const mine = sessionCurrentTasks(state.sessionKey, process.pid).find((t) => t.status === "active");
       if (mine) {
+        const payload = compactResumePrompt(mine) + anchorExtra;
         if (autonomyOn) {
           autoChain = 0; // 压缩=新阶段, 连续计数重置
           try {
-            await pi.sendUserMessage(compactResumePrompt(mine), { deliverAs: "followUp" });
+            await pi.sendUserMessage(payload, { deliverAs: "followUp" });
             const total = mine.steps.length; const done = mine.steps.filter((s) => s.done).length;
             try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩完成: 自主模式已发送继续指令 T${mine.id} [${done}/${total}]`, "info"); } catch { /* 忽略 */ }
           } catch (e) {
             // 发送失败降级素材注入, 不阻断
-            pi.sendMessage({ customType: "carliber-memory", content: compactResumePrompt(mine), display: true, details: { compactResume: true } });
+            pi.sendMessage({ customType: "carliber-memory", content: payload, display: true, details: { compactResume: true } });
             try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩恢复: 继续指令发送失败(${String(e).slice(0, 50)}), 已改素材注入`, "warning"); } catch { /* 忽略 */ }
           }
         } else {
-          pi.sendMessage({ customType: "carliber-memory", content: compactResumePrompt(mine), display: true, details: { compactResume: true } });
+          pi.sendMessage({ customType: "carliber-memory", content: payload, display: true, details: { compactResume: true } });
           const total = mine.steps.length; const done = mine.steps.filter((s) => s.done).length;
           try { (ctx as unknown as PiCtx).ui?.notify?.(`压缩完成: 已注入任务恢复锚 T${mine.id} [${done}/${total}]`, "info"); } catch { /* 忽略 */ }
         }
+      } else if (anchorExtra) {
+        // 无任务: 用户输入锚仍注入(压缩丢的意图线索不该依赖任务存在)
+        pi.sendMessage({ customType: "carliber-memory", content: anchorExtra, display: true, details: { compactResume: true } });
       }
     } catch { /* 恢复注入失败不阻断 */ }
   });
