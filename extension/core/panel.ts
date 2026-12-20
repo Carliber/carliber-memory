@@ -214,7 +214,7 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
   // dock 恒一行(输入栏上方): 本会话接手的进行中任务摘要; 无进行中 → 0 行消失(输入栏上方干净, 面板里写「无任务」)。点击一行开居中面板。对话框无最小化。
   if (place === "dock" && st.min) {
     const t = listTasks(undefined, false, { key: o.key, projectId: o.projectId })
-      .find((x) => x.status === "active" && ((o.key && x.sessionKeys.includes(o.key)) || (o.pid != null && x.ownerPid === o.pid)));
+      .find((x) => x.status === "active" && x.projectId === (o.projectId ?? null) && ((o.key && x.sessionKeys.includes(o.key)) || (o.pid != null && x.ownerPid === o.pid)));   // 只认会话项目的任务(用户拍板: 跨项目任务不上 dock, 无匹配→无任务占位; 展开面板仍全局视角)
     if (t) {
       st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
       const total = t.steps.length, done = t.steps.filter((s) => s.done).length;
