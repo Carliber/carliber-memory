@@ -80,5 +80,23 @@ t("vec: 同步 searchAll 纯关键词(无 {语义} 标记)", !syncOut.includes("
 const outD = await R.searchAllAsync("古董网游的美术资源怎么拆", { scope: "p:1" });
 t("vec: 关键词零命中时语义路独立召回", outD.includes("whzlib") && outD.includes("{语义}"));
 
+// 8. 存量回填 SQL 回归: 五表 UNION + ORDER BY(rowid 不在 UNION 结果列, 曾报 "1st ORDER BY term does not match")
+{
+  const db = B.getDb();
+  db.prepare("INSERT INTO facts(id, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,?)")
+    .run("f:backfill-probe", "global", "active", "回填探针", "裸 SQL 存量行", "{}", "{}", new Date().toISOString(), 1);
+  let rows: unknown[] = [];
+  let sqlErr = "";
+  try {
+    rows = db.prepare(`SELECT id, 'task' AS kind, scope, title, body, data FROM tasks
+     UNION ALL SELECT id, 'fact', scope, title, body, data FROM facts
+     UNION ALL SELECT id, 'diary', scope, title, body, data FROM diaries
+     UNION ALL SELECT id, 'lesson', scope, title, body, data FROM lessons
+     UNION ALL SELECT id, 'project', scope, title, body, data FROM projects ORDER BY id`).all();
+  } catch (e) { sqlErr = e instanceof Error ? e.message : String(e); }
+  const probe = (rows as Array<{ id: string }>).find((r) => r.id === "f:backfill-probe");
+  t("vec: 回填 UNION SQL 不抛且含存量行(ORDER BY 列回归)", !sqlErr && !!probe, sqlErr);
+}
+
 console.log(`\n=== vec: ${pass} 通过 / ${fail} 失败 ===`);
 process.exit(fail ? 1 : 0);

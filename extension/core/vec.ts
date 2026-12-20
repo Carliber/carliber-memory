@@ -119,7 +119,7 @@ export function ensureBackfill(): void {
          UNION ALL SELECT id, 'fact', scope, title, body, data FROM facts
          UNION ALL SELECT id, 'diary', scope, title, body, data FROM diaries
          UNION ALL SELECT id, 'lesson', scope, title, body, data FROM lessons
-         UNION ALL SELECT id, 'project', scope, title, body, data FROM projects ORDER BY rowid`,
+         UNION ALL SELECT id, 'project', scope, title, body, data FROM projects ORDER BY id`,
       ).all() as unknown as Array<{ id: string; kind: string; scope: string; title: string; body: string | null; data: string }>;
       const have = new Set(
         (db.prepare("SELECT kind, ref FROM embeddings WHERE kind IN ('fact','diary','lesson','task','project')").all() as unknown as Array<{ kind: string; ref: string }>)
