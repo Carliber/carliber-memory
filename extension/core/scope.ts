@@ -167,18 +167,16 @@ export function classifyProject(title: string): Project | null {
 
 // ---------- v7: 装载段项目行 + project 工具 ----------
 
-/** [项目台账] 载入行(≤200 字): 当前项目或未注册提示 + 全量项目数; 超预算自裁描述/又名/路径, 绝不丢当前项目行
- * 当前项目判定优先级(用户拍板: 会话身份跟实际写入): 会话 projectId(观察器跟随实际编辑所属项目) > 开局 scope > cwd 归类 */
-export function projectLoadLine(cwd: string, scope: string, projectId?: number | null): string {
+/** [项目台账] 载入行(≤200 字): 会话项目一个变量(projectId, project focus 唯一写入; 不从 cwd/scope 推导——用户拍板 2026-12-20)
+ * 有 → 当前项目行; 无/项目已删 → 占位行教 focus(首行永不丢 A19); 超预算自裁描述/又名/路径, 绝不丢当前项目行 */
+export function projectLoadLine(projectId?: number | null): string {
   const projects = listProjects();
   const total = `[项目台账] 共 ${projects.length} 个项目(完整 /projects)`;
-  const proj = (projectId != null ? projects.find((p) => p.id === projectId) : undefined)
-    ?? projects.find((p) => scope === `p:${p.id}`)
-    ?? resolveProject(cwd);
-  if (!proj) return `${total}\n当前目录未注册项目 — 用户告知项目名后 project add/update`;
+  const proj = projectId != null ? projects.find((p) => p.id === projectId) : undefined;
+  if (!proj) return `${total}\n会话项目未定 — 进会话为空, 只由 project focus 切换(模型按用户需求判断调用); focus 后装载段/dock/归档跟着走`;
   const others = proj.names.filter((n) => n !== proj.slug);
   const base = `当前项目: ${proj.slug} [${proj.kind}]`;
-  const path0 = proj.paths[0] ?? proj.cwd ?? cwd;
+  const path0 = proj.paths[0] ?? proj.cwd ?? "";
   const avail = PROJECT_LINE_BUDGET - total.length - 1;
   const trimTo = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, Math.max(0, n - 1))}…`);
   let desc = proj.description ? ` — ${proj.description}` : "";

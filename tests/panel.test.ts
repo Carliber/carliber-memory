@@ -242,7 +242,7 @@ t("排序: 不传当前项目 → 有项目(排队)仍在无项目(进行中)之
 t("排序: 传当前项目 → 当前项目任务排到其他项目进行中之前", pos(oProj, "面板项目任务") < pos(oProj, "多步任务") && pos(oProj, "面板项目任务") < pos(oProj, "别的会话的任务"), `${pos(oProj, "面板项目任务")} vs ${pos(oProj, "多步任务")}/${pos(oProj, "别的会话的任务")}`);
 t("排序+项目标识: 行宽不变", widths(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj), P.DOCK_WIDTH));
 t("当前项目显示: 顶行 = 任务 N · 项目名(有当前项目)", (() => { const top = flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj)[0]); return top.includes("任务 ") && top.includes("panel-proj"); })(), flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oProj)[0]));
-t("当前项目显示: 无当前项目 → 顶行只有 任务 N(无项目名)", (() => { const top = flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain)[0]); return top.startsWith("╭─ 任务 ") && !/·/.test(top); })(), flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain)[0]));
+t("当前项目显示: 无当前项目 → 顶行 任务 N · 无项目(占位)", (() => { const top = flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain)[0]); return top.startsWith("╭─ 任务 ") && top.includes("无项目"); })(), flat(P.panelRows(P.newPanelState(), P.DOCK_WIDTH, oPlain)[0]));
 
 // ---------- 最小化: 点 dock 顶行 → 收成右上一行; 再点恢复 ----------
 const mAdd = T.executeTaskAction({ action: "add", title: "最小化任务", steps: ["甲", "乙", "丙"], when: "now" }, ctx);
@@ -266,7 +266,7 @@ t("空态: 任务归档后无本会话接手 → dock 一行「无任务 0/0 无
 T.executeTaskAction({ action: "add", title: "会话项目最小化任务", steps: ["甲"], when: "now" }, ctx);
 t("当前项目显示: 空态也常驻(项目名写到竖线前面: 项目名 │ 无任务)", (() => { const s = P.newPanelState(); s.min = true; const r = flats(P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobodyProj", projectId: pidP }, "dock", 3).rows); return r.length === 1 && r[0].includes("panel-proj │") && r[0].includes("无任务 0/0 无步骤"); })(), (() => { const s = P.newPanelState(); s.min = true; return flats(P.panelView(s, P.DOCK_WIDTH, { interactive: false, key: "nobodyProj", projectId: pidP }, "dock", 3).rows)[0] ?? "(空)"; })());
 t("当前项目显示: 最小化行=项目名 │ ▣任务+标题+步骤▸+计数", (() => { const s = P.newPanelState(); s.min = true; const r = flats(P.panelView(s, P.DOCK_WIDTH, oProj, "dock", 3).rows); return r.length === 1 && r[0].includes("panel-proj │") && r[0].includes("会话项目最小") && r[0].includes("▸ 甲") && r[0].includes("[0/1]"); })(), (() => { const s = P.newPanelState(); s.min = true; return flats(P.panelView(s, P.DOCK_WIDTH, oProj, "dock", 3).rows)[0]; })());
-t("当前项目显示: 最小化行无当前项目时只有任务摘要(竖线开头无项目名)", (() => { const s = P.newPanelState(); s.min = true; const r = flats(P.panelView(s, P.DOCK_WIDTH, oPlain, "dock", 3).rows); return r.length === 1 && !r[0].includes("panel-proj") && r[0].includes("会话项目最小化任务"); })(), (() => { const s = P.newPanelState(); s.min = true; return flats(P.panelView(s, P.DOCK_WIDTH, oPlain, "dock", 3).rows)[0]; })());
+t("当前项目显示: 最小化行无当前项目 → 无项目 │ 占位(不消失)", (() => { const s = P.newPanelState(); s.min = true; const r = flats(P.panelView(s, P.DOCK_WIDTH, oPlain, "dock", 3).rows); return r.length === 1 && r[0].includes("无项目 │") && !r[0].includes("panel-proj") && r[0].includes("会话项目最小化任务"); })(), (() => { const s = P.newPanelState(); s.min = true; return flats(P.panelView(s, P.DOCK_WIDTH, oPlain, "dock", 3).rows)[0]; })());
 
 console.log(`=== panel: pass=${pass} fail=${fail} ===`);
 process.exit(fail ? 1 : 0);

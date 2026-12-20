@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { INJECT_PREFIX_RE } from "./base.ts";
 import { listActiveLessons, quotaFor, recordHit, type Lesson } from "./lessons.ts";
 import { sessionHasTask } from "./tasks.ts";
-import { resolveProject } from "./scope.ts";
+import { listProjects, resolveProject } from "./scope.ts";
 
 export const CORRECTION_RE = /你妈|傻逼|放屁|尼玛|他妈的|不是让你|谁让你|我不是说过|说了多少次|跟你说过|为什么还是|不对|你为什么不|又.{0,6}(?:错|忘|漏|犯|搞砸)|谁提的|应合|不要猜|别猜|乱猜|有病吗|说什么呢|让你.{0,6}了吗/;
 export const IRREVERSIBLE_RE = /rm -rf|svn delete|git rm|git push|drop table|truncate|delete from|update \w+ set|pkill|kill -9|redis-cli (del|flush)|format|mkfs|dd if=/i;
@@ -24,8 +24,12 @@ export interface DetectorState {
 
 export interface SessionState {
   sessionKey: string; cwd: string; scope: string;
-  /** 当前项目(任务语境, 会话变量, 不从 cwd 推; 与 scope 字段来源不同): 本会话进行中任务的项目, 无则 null */
+  /** 会话身份: 当前项目(一个变量; 只由 project focus 写入/会话恢复读库, 不从 cwd/任务推); scope 仅数据装载域, 身份显示永不走 scope 兜底 */
   projectId: number | null;
+  /** 跨项目写警告已提醒过的项目 slug(每项目一次, 防刷屏; 只警告不改身份) */
+  foreignWarned: string[];
+  /** 待投递的跨项目写警告消息(turn_end 投出即清) */
+  pendingForeignMsg: string | null;
   injectedCount: Record<string, number>;
   deferred: Array<[string, string]>;
   runSegments: number;
@@ -43,7 +47,7 @@ export interface SessionState {
 
 export function newSessionState(sessionKey: string, cwd: string, scope: string): SessionState {
   return {
-    sessionKey, cwd, scope, projectId: null,
+    sessionKey, cwd, scope, projectId: null, foreignWarned: [], pendingForeignMsg: null,
     injectedCount: {}, deferred: [], runSegments: 0,
     turnActions: [], recentActions: [], turnHits: [], hitTriggers: {},
     lastUserMessage: "", correctionThisRun: false,
@@ -65,6 +69,7 @@ export function restoreState(json: string | null, fallback: { sessionKey: string
       detector: { ...base.detector, ...(o.detector ?? {}) },
       injectedCount: o.injectedCount ?? {},
       deferred: Array.isArray(o.deferred) ? o.deferred : [],
+      foreignWarned: Array.isArray(o.foreignWarned) ? o.foreignWarned : [],
       turnActions: o.turnActions ?? [], recentActions: o.recentActions ?? [],
       turnHits: o.turnHits ?? [], hitTriggers: o.hitTriggers ?? {},
       lastRunInjected: o.lastRunInjected ?? [], runInjected: o.runInjected ?? [],
@@ -172,6 +177,23 @@ export function observeUserMessage(state: SessionState, text: string): { correct
 
 export interface ToolStartResult { hits: Array<{ id: string; why: string }>; artifact: string | null }
 
+/** 跨项目写检测(用户拍板): edit/write 路径属于已注册项目但≠会话身份 → 警告一次(每项目一次; 未注册目录/会话项目内不警告)。
+ * 只提示模型 focus 切换, 永不改写身份(P6); 身份错位=装载段/dock/归档全偏, 值得当场提醒。 */
+export function foreignWriteMessage(state: SessionState, path: string): string | null {
+  const norm = (s: string) => s.toLowerCase().replace(/\\/g, "/").replace(/\/+$/, "");
+  const low = norm(path);
+  if (!low) return null;
+  const projects = listProjects();
+  const owner = projects.find((pr) => {
+    const bases = [...pr.paths, ...(pr.cwd ? [pr.cwd] : [])].map(norm).filter(Boolean);
+    return bases.some((b) => low === b || low.startsWith(`${b}/`));
+  });
+  if (!owner || owner.id === state.projectId || state.foreignWarned.includes(owner.slug)) return null;
+  state.foreignWarned.push(owner.slug);
+  const cur = state.projectId != null ? (projects.find((p) => p.id === state.projectId)?.slug ?? "?") : "无";
+  return `跨项目写入: ${path} 属于项目 ${owner.slug}, 会话项目为 ${cur} — 若此工作属于 ${owner.slug}, 先 project focus ${owner.slug} 切换会话身份(身份错位=装载段/dock/归档全偏); 与会话项目无关的一次性操作可忽略(每项目只提醒一次)`;
+}
+
 export function observeToolStart(state: SessionState, tool: string, args: unknown): ToolStartResult {
   const a = (args ?? {}) as Record<string, unknown>;
   const p = String(a?.path ?? "").toLowerCase();
@@ -189,6 +211,8 @@ export function observeToolStart(state: SessionState, tool: string, args: unknow
       m.set(p, (m.get(p) ?? 0) + 1);
       det.editStreaks = [...m];
     }
+    const fw = foreignWriteMessage(state, String(a?.path ?? ""));
+    if (fw) state.pendingForeignMsg = fw;
   }
   if (tool === "task" || tool === "todo_write") det.sawTaskCall = true;
   else if (/^(bash|edit|write)$/.test(tool)) det.actionStreak++;

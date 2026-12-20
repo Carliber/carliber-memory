@@ -611,6 +611,12 @@ export default function (pi: ExtensionAPI) {
       const seg = buildSegment(immediate, st, "即时");
       if (seg) emitSeg(st, seg, immediate);
     }
+    // 跨项目写警告: 路径属已注册项目但≠会话身份 → 提醒模型 focus(只警告不改身份)
+    if (st.pendingForeignMsg) {
+      const msg = st.pendingForeignMsg;
+      st.pendingForeignMsg = null;
+      try { pi.sendMessage({ customType: "carliber-memory", content: msg, display: true, details: {} }); } catch { /* 忽略 */ }
+    }
     const sig = riskSignalOf(actions);
     if (sig && Date.now() - st.lastRiskNoteAt > 60_000) {
       st.lastRiskNoteAt = Date.now();

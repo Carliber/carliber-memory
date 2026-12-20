@@ -34,7 +34,7 @@ export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd:
   const conflicts = listConflicts(opts.scope).length;
   const pending = pendingActionLines(opts.scope, 5);
   const snapshot: Snapshot = {
-    fingerprint: buildTag(), resident, projectLine: projectLoadLine(opts.cwd, opts.scope, opts.projectId), handoffText: hand.text, facts,
+    fingerprint: buildTag(), resident, projectLine: projectLoadLine(opts.projectId), handoffText: hand.text, facts,
     diary: diary.map((d) => ({ ...d })), counts, conflicts, pending,
     semanticOff: !modelPresent(),
   };

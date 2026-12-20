@@ -39,7 +39,7 @@ t("A19: project update 成功", up.includes("已更新"));
 t("A19: names 多值等权(任一叫法可匹配)", SC.findProjectByName("列检")?.id === pid && SC.findProjectByName("列检HMIS数据接口服务")?.id === pid && SC.findProjectByName("hmis")?.id === pid);
 const p1 = SC.getProject(pid)!;
 t("A19: project 字段 repo/description/names 落库", p1.repo === "svn://svn.example/hmis" && p1.description === "列检HMIS数据接口服务" && p1.names.includes("hmis") && p1.names.includes("hmisService"));
-const line = SC.projectLoadLine("/tmp/v7/hmisService", `p:${pid}`);
+const line = SC.projectLoadLine(pid);
 t("A19: 装载段 [项目台账] 行含当前项目/描述/又名/路径", line.includes("[项目台账] 共") && line.includes("当前项目: hmisService") && line.includes("列检HMIS数据接口服务") && line.includes("列检 / hmis") && line.includes("/tmp/v7/hmisService"));
 t("A19: names 全量替换(update 后再传只留新列表)", (() => {
   SC.upsertProject("tmpnames", { kind: "misc" });
@@ -53,8 +53,8 @@ t("A19: add 禁止重复, rm 只剩空壳可删", (() => {
   const rm = SC.projectAction({ action: "rm", name: "shell-x" });
   return dup.includes("已存在") && rm.includes("已删") && !SC.findProjectByName("shell-x");
 })());
-t("A19: 未注册 cwd 提示未注册行", SC.projectLoadLine("/tmp/not-registered-v7", "none").includes("当前目录未注册项目"));
-const open = SN.buildOpenSection({ scope: `p:${pid}`, sessionKey: "sV7", cwd: "/tmp/v7/hmisService" });
+t("A19: 无会话项目 → 占位行教 focus(不再 cwd 兜底)", SC.projectLoadLine(null).includes("会话项目未定") && SC.projectLoadLine(undefined).includes("会话项目未定"));
+const open = SN.buildOpenSection({ scope: `p:${pid}`, projectId: pid, sessionKey: "sV7", cwd: "/tmp/v7/hmisService" });
 t("A19: 装载段含 [项目台账] 当前项目行", open.text.includes("[项目台账]") && open.text.includes("当前项目: hmisService"));
 
 // ---------- A21 diary 只装本 scope ----------
@@ -202,8 +202,8 @@ t("A20: 构造 5 类超量 → 长度≤4000 且计数/推送行必在", (() => 
 // ---------- v7 审查修复回归(F1.1-F1.4/F2.1-F2.3/F4.2/F5.2) ----------
 t("F1.1: 长描述+多 name 项目行 ≤200 且保留当前项目行(不再整行丢)", (() => {
   const pidL = SC.upsertProject("longproj-v7", { kind: "work", description: "这是一段非常长的项目描述".repeat(10), names: "名称一,名称二,名称三,名称四,名称五,名称六,名称七,名称八".split(","), paths: ["/tmp/v7/long"] });
-  const line = SC.projectLoadLine("/tmp/v7/long", `p:${pidL}`);
-  const o = SN.buildOpenSection({ scope: `p:${pidL}`, sessionKey: "sV7", cwd: "/tmp/v7/long" });
+  const line = SC.projectLoadLine(pidL);
+  const o = SN.buildOpenSection({ scope: `p:${pidL}`, projectId: pidL, sessionKey: "sV7", cwd: "/tmp/v7/long" });
   return line.length <= 200 && line.includes("当前项目: longproj-v7") && o.text.includes("当前项目: longproj-v7");
 })());
 t("F1.1/A20: compile 直接收到超长 projectLine 也保留当前项目行", (() => {

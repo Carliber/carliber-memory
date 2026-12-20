@@ -168,7 +168,9 @@ function layout(st: PanelState, w: number, o: PanelOpts): Layout {
   const tasks = listTasks(undefined, false, { key: o.key, projectId: o.projectId });
   if (!tasks.length) return { rows: [], owner: [], ids: [], range: new Map() };
   const projName = o.projectId != null ? projectSlugOf(o.projectId) : null;
-  const headMid = projName ? [seg(`任务 ${tasks.length}`, "accent"), seg(" · ", "dim"), seg(projName, "accent"), seg(" ", "dim")] : [seg(`任务 ${tasks.length}`, "accent"), seg(" ", "dim")];
+  const headMid = projName
+    ? [seg(`任务 ${tasks.length}`, "accent"), seg(" · ", "dim"), seg(projName, "accent"), seg(" ", "dim")]
+    : [seg(`任务 ${tasks.length}`, "accent"), seg(" · ", "dim"), seg("无项目", "muted"), seg(" ", "dim")];   // 无项目也占位(不消失)
   const rows: Seg[][] = [[...framed(seg("╭─ ", "dim"), headMid, seg("─ ", "dim"), "─", w - 3), seg("✕ ", "muted"), seg("╮", "dim")]];
   const owner: (number | null)[] = [null];
   const ids: number[] = []; const range = new Map<number, [number, number]>();
@@ -206,7 +208,7 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
   if (!L.rows.length) {
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
     // 无任务(dock 与对话框同口径): 一行「[当前项目] 无任务 0/0 无步骤」占位(空态显式显示, 不消失; 当前项目常驻输入框上方)
-    const proj = o.projectId != null ? [seg(`[${projectSlugOf(o.projectId)}] `, "accent")] : [];
+    const proj = o.projectId != null ? [seg(`[${projectSlugOf(o.projectId)}] `, "accent")] : [seg("[无项目] ", "muted")];
     return { rows: [content([...proj, seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
   }
   // dock 恒一行(输入栏上方): 本会话接手的进行中任务摘要; 无进行中 → 0 行消失(输入栏上方干净, 面板里写「无任务」)。点击一行开居中面板。对话框无最小化。
@@ -217,7 +219,7 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
       st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
       const total = t.steps.length, done = t.steps.filter((s) => s.done).length;
       const cnt = total ? [seg(` [${done}/${total}]`, "muted")] : [];
-      const proj = o.projectId != null ? [seg(`${projectSlugOf(o.projectId)} `, "accent"), seg("│ ", "dim")] : [seg("│ ", "dim")];   // 项目写到竖线前面(用户拍板: 会话项目与任务分开的视觉表达)
+      const proj = o.projectId != null ? [seg(`${projectSlugOf(o.projectId)} `, "accent"), seg("│ ", "dim")] : [seg("无项目 ", "muted"), seg("│ ", "dim")];   // 项目写到竖线前面(用户拍板: 会话项目与任务分开的视觉表达; 无项目占位)
       const cur = t.steps.find((s) => !s.done);   // 正在进行的步骤(第一个未勾)
       const step = cur ? [seg("▸ ", "dim"), seg(cut(cur.text, 28), "muted")] : [];
       const projW = sw(proj);   // 项目前缀(名字+竖线)占宽, 从标题截断预算里扣除, 保计数不被挤掉
@@ -226,7 +228,7 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
     }
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
     // 空态一行: 项目写到竖线前面(会话项目常驻, 与任务分开); 点击可开面板看全部(命中判定 panelClick min 态 y=0 → restore)
-    const proj = o.projectId != null ? [seg(`${projectSlugOf(o.projectId)} `, "accent"), seg("│ ", "dim")] : [seg("│ ", "dim")];
+    const proj = o.projectId != null ? [seg(`${projectSlugOf(o.projectId)} `, "accent"), seg("│ ", "dim")] : [seg("无项目 ", "muted"), seg("│ ", "dim")];
     return { rows: [framed(proj[0], [...proj.slice(1), seg("无任务 0/0 无步骤", "muted")], seg(" │", "dim"), " ", w)], owner: [null] };
   }
   const contentRows = L.rows.length - 2;

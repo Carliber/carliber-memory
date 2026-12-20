@@ -180,6 +180,29 @@ const fileNew = join(dir, "new-never-existed.ts");
   t("身份: 写文件路径不碰身份(身份只随任务)", s.projectId === null);
 }
 
+// ---- 跨项目写警告(foreignWriteMessage: 只警告不改身份; 每项目一次; 未注册路径不烦) ----
+{
+  const SC = await import("../extension/core/scope.ts");
+  const dirA = join(dir, "fwA"); const dirB = join(dir, "fwB");
+  const pidA = SC.upsertProject("fw-proj-a", { kind: "work", paths: [dirA.replace(/\\/g, "/")] });   // 项目路径正斜杠: 覆盖写入反斜杠的 norm
+  const pidB = SC.upsertProject("fw-proj-b", { kind: "work", paths: [dirB] });
+  const s = O.newSessionState("kFw", dirA, "none");
+  s.projectId = pidA;
+  const fA = join(dirA, "a.ts"); const fB = join(dirB, "b.ts");
+  O.observeToolStart(s, "edit", { path: fA });
+  t("跨项目写: 会话项目内路径 → 不警告", s.pendingForeignMsg === null);
+  O.observeToolStart(s, "write", { path: fB });
+  t("跨项目写: 别项目路径(写入反斜杠 vs 项目正斜杠) → 警告含项目名+focus 建议+当前项目名", !!s.pendingForeignMsg && s.pendingForeignMsg.includes("fw-proj-b") && s.pendingForeignMsg.includes("project focus") && s.pendingForeignMsg.includes("fw-proj-a"));
+  t("跨项目写: 警告不改身份(只提示)", s.projectId === pidA);
+  O.observeToolStart(s, "write", { path: join(dirB, "c.ts") });
+  t("跨项目写: 同项目第二文件不再警告(每项目一次)", !!s.pendingForeignMsg && !s.pendingForeignMsg.includes("c.ts"));
+  O.observeToolStart(s, "write", { path: join(dir, "unregistered", "x.ts") });
+  t("跨项目写: 未注册路径不警告", !!s.pendingForeignMsg && !s.pendingForeignMsg.includes("unregistered"));
+  const s2 = O.newSessionState("kFw2", dirB, "none");
+  O.observeToolStart(s2, "edit", { path: fB });
+  t("跨项目写: 会话无项目+路径属已注册项目 → 警告引导 focus", !!s2.pendingForeignMsg && s2.pendingForeignMsg.includes("fw-proj-b") && s2.pendingForeignMsg.includes("会话项目为 无"));
+}
+
 console.log(`\nobserve: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
 console.log("ALL PASS");
