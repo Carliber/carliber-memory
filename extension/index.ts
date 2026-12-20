@@ -33,7 +33,7 @@ import {
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
   type PanelAct, type PanelState, type Seg,
 } from "./core/panel.ts";
-import { searchAll } from "./core/recall.ts";
+import { searchAllAsync } from "./core/recall.ts";
 import { ensureSession, recordMaterial, settleSession, backfillStale } from "./core/handoff.ts";
 import { registerMemoryCommands } from "./core/texts.ts";
 import {
@@ -781,7 +781,7 @@ export default function (pi: ExtensionAPI) {
     description: "找东西的唯一入口, 七类一起查: 会话 / 任务 / 日记 / 记忆 facts / 教训 / 项目 / 对话原文(messages 全文)。凡「上次/之前/说过/在哪/谁让你」类问题必须先调本工具, 禁止扫目录或翻会话目录。architecture/设计/重写后 也先 recall。",
     parameters: Type.Object({ query: Type.String({ description: "关键词; 多个词用空格分开" }) }),
     async execute(_id, params) {
-      return { content: [{ type: "text", text: searchAll(params.query, { scope: state?.scope ?? "none" }) }], details: {} };
+      return { content: [{ type: "text", text: await searchAllAsync(params.query, { scope: state?.scope ?? "none" }) }], details: {} };
     },
   });
 

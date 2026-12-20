@@ -6,6 +6,15 @@
  * 例外: 计数事件(record.counter)瘦身只带 field/delta 不带快照, revert 跳过计数恢复到上一条实质变更, 事件表不随命中膨胀。
  */
 import { getDb, now } from "./base.ts";
+import { queueEmbed, recordEmbedText } from "./vec.ts";
+
+/** 语义向量挂点: 文本未变时 queueEmbed 内部跳过 */
+function embedRecOnChange(r: Rec): void {
+  try {
+    const t = recordEmbedText(r.kind, r.title, r.body, r.data);
+    if (t) queueEmbed(r.kind, r.id, r.scope, t);
+  } catch { /* 语义通道尽力: 不影响主写 */ }
+}
 
 export interface Rec {
   id: string; kind: string; scope: string; status: string;
@@ -108,6 +117,7 @@ export function insertRec(input: {
       actor: input.actor ?? "system", payload: { prev: null, after: snapshotOf(rec) },
     });
   });
+  embedRecOnChange(rec);
   return rec;
 }
 
@@ -137,6 +147,7 @@ export function updateRec(
       actor: meta.actor ?? "system", payload: { prev, after: snapshotOf(next), ...(meta.extra ?? {}) },
     });
   });
+  embedRecOnChange(next);
   return next;
 }
 

@@ -10,6 +10,7 @@ import { basename, join } from "node:path";
 import { getDb, INJECT_PREFIX_RE, isSensitiveText, localDate, now } from "./base.ts";
 import { piSessionsDir, sessionJsonlPath } from "./paths.ts";
 import { metaDel, metaSet, tx } from "./store.ts";
+import { queueEmbed } from "./vec.ts";
 
 export interface ExtractedMessage {
   seq: number; ts: string; tsRaw: string; role: "user" | "assistant" | "model_change";
@@ -104,6 +105,7 @@ export function ingestSessionMessages(sessionKey: string, cwd: string, jsonlPath
   if (!msgs.length) return 0;
   const db = getDb();
   let inserted = 0;
+  const newMsgs: Array<{ id: number; text: string }> = [];
   tx(() => {
     const stmt = db.prepare(
       `INSERT OR IGNORE INTO messages(session_key, seq, ts, local_date, role, text, model, provider, in_tokens, out_tokens, stop_reason)
@@ -111,9 +113,11 @@ export function ingestSessionMessages(sessionKey: string, cwd: string, jsonlPath
     );
     for (const m of msgs) {
       const r = stmt.run(sessionKey, m.seq, m.ts, localDate(m.ts), m.role, m.text, m.model, m.provider, m.in_tokens, m.out_tokens, m.stop_reason);
+      if (Number(r.changes ?? 0) > 0) newMsgs.push({ id: Number(r.lastInsertRowid), text: m.text });
       inserted += Number(r.changes ?? 0);
     }
   });
+  for (const m of newMsgs) queueEmbed("message", String(m.id), null, m.text);
   syncSessionModelMix(sessionKey);
   return inserted;
 }
@@ -137,10 +141,11 @@ export function ingestLiveMessage(
   const seq = Number(maxRow?.m ?? -1) + 1;
   const ts = input.ts ? isoOf(input.ts) : now();
   try {
-    db.prepare(
+    const r = db.prepare(
       `INSERT OR IGNORE INTO messages(session_key, seq, ts, local_date, role, text, model, provider, in_tokens, out_tokens, stop_reason)
        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(sessionKey, seq, ts, localDate(ts), input.role, text, input.model ?? null, input.provider ?? null, null, null, null);
+    if (Number(r.changes ?? 0) > 0) queueEmbed("message", String(r.lastInsertRowid), null, text);
   } catch { return false; }
   syncSessionModelMix(sessionKey);
   return true;
@@ -208,6 +213,15 @@ function toMessageRow(r: Record<string, unknown>): MessageRow & { cwd: string | 
     stop_reason: r.stop_reason == null ? null : String(r.stop_reason),
     cwd: r.cwd == null ? null : String(r.cwd),
   };
+}
+
+/** 按 id 取消息行(语义召回的对话原文补位用) */
+export function messagesByIds(ids: number[]): Array<MessageRow & { cwd: string | null }> {
+  if (!ids.length) return [];
+  const rows = getDb().prepare(
+    `SELECT m.*, s.cwd FROM messages m LEFT JOIN sessions s ON s.session_key = m.session_key WHERE m.id IN (${ids.map(() => "?").join(",")})`,
+  ).all(...ids) as unknown as Array<Record<string, unknown>>;
+  return rows.map(toMessageRow);
 }
 
 function termCondition(t: string, params: unknown[]): string {

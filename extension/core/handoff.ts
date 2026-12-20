@@ -12,6 +12,7 @@ import { ingestSessionMessages, markPendingMessage, retryPendingMessages } from 
 import { logAction } from "./actions.ts";
 import { resolveScope } from "./scope.ts";
 import { sessionJsonlPath } from "./paths.ts";
+import { queueEmbed, sessionEmbedText } from "./vec.ts";
 import { clearContextNotes, listContextNotes } from "./context.ts";
 
 /** final 结账时归档本会话全部 notes(会话已结束, 不再注入; 原文留在库可查) */
@@ -247,6 +248,11 @@ export async function settleSession(key: string, cwd: string, opts: { final?: bo
   getDb().prepare(
     `UPDATE sessions SET summary = COALESCE(NULLIF(?, ''), summary), started_at = COALESCE(?, started_at), ended_at = ${endedSql}, handoff = ?, artifacts = ?, dirty = ?, material = ?, updated_at = ? WHERE session_key = ?`,
   ).run(...args, JSON.stringify(h), JSON.stringify(h.artifacts), dirty, JSON.stringify(m), now(), key);
+  // v7.3 语义向量: 会话 summary/handoff 变化即重嵌入(文本未变内部跳过)
+  try {
+    const t = sessionEmbedText(summary, JSON.stringify(h));
+    if (t) queueEmbed("session", key, null, t);
+  } catch { /* 尽力 */ }
   // v7: 会话逐轮消息入库(messages 单表) + 模型归属汇总(model_mix)
   if (existsSync(jp)) {
     try { ingestSessionMessages(key, cwd, jp); } catch { markPendingMessage(key); }

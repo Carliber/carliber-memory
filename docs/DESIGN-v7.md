@@ -277,3 +277,20 @@ v6 骨架(纯函数内核 + records/events 单库 + 三宿主薄壳)成立, 不�
 1. **v7 是否按此稿直接实施?** (设计→实现由我直接做, 还是先等你过目)
 2. **数据修复授权**: p:52–57 壳项目删除/补描述、3 条垃圾教训归档、42 sessions 回填、messages 342 会话回填、项目台账补全、会话提炼补录 —— 是否同意动真库?
 3. **v6 未 commit**: 是否先把 v6 工作区提交(或归档), 再做 v7?
+
+---
+
+## 7. v7.3 语义向量召回(关键词+语义双路)
+
+**动机**: 关键词(FTS5/LIKE)查不到改述——「老游戏美术资源怎么拆」查不到「刀剑封魔录贴图 whzlib 提取」。用户拍板方案 A(sqlite-vec + 本地 embedding)。
+
+**架构**(2026-12-20 实施):
+- 模型: bge-small-zh-v1.5 Q8(24.5MB, 512 维, mean-pool+L2 归一), `~/.local/share/carliber-memory/models/`; 运行时 local_files_only 零网络; 安装 `npm run download-models`(hf-mirror 下载一次)。CARLIBER_NO_EMBED=1 显式禁用 / CARLIBER_EMBED_DIR 重定向(测试注入口)。
+- 存储: 单库 `embeddings`(id/kind/ref/scope/text 溯源) + `embeddings_vec`(vec0 float[512], rowid 对齐); (kind,ref) UNIQUE, upsert 覆盖。
+- **坑(实证)**: vec0 虚拟表 rowid 不能用 `?` 参数绑定(node:sqlite 报 "Only integers are allows for primary key values")——rowid 一律 SQL 字面量(内部整数无注入面); 向量以 Float32Array 底层 buffer 作 BLOB 绑定(MATCH 参数绑定可行); StatementSync 无 .exec() 只有 db.exec()。
+- 写入: store.ts insertRec/updateRec(五类 records 唯一状态入口) + messages 两插入路径 + handoff session 更新 → `queueEmbed`(内存 Map 攒批: 8 条或 400ms; 文本未变跳过防高频 update 重复计算; flush 失败保留队列重试; 模型缺失清队列退关键词)。
+- 查询: `searchAllAsync` = 先 embed 查询 → vec0 KNN k=80 → distance<1.2(L2≈余弦≥0.28, 实测相关改述对 0.3-0.66 无关对<0.25)→ 按 kind 分桶注入 `searchAll`(同步关键词版加可选 sem 参数) 各段补位, 语义条目带 `{语义}` 标记; facts/lesson 的 scope 过滤与关键词路同规则; 语义命中 fact 同样 recall++ 恢复曝光。
+- 回填: `ensureBackfill`(首次语义调用启动, 后台分批 16 条+100ms 让步, 幂等查缺; 真库 5043 条≈2-3 分钟一次性)。
+- 宿主: pi(recall 工具 async 双路); dsh/zcode 保持同步关键词路(签名未变不退化, 升级待后续)。
+
+**验收 A34-A46**: tests/vec.test.ts(13: 建表/通道/KNN 改述/双类命中/scope/标记/独立召回)+ vec-off.test.ts(7: 断源降级/队列清空/写路径不炸)。全量 11 组文件 ALL PASSED。

@@ -2,10 +2,12 @@
  * base.ts — 存储基座: 单库 schema / 连接 / 沙箱守卫 / 运行态指纹 / 时间 (v6 §3 §12.1)
  */
 import { DatabaseSync } from "node:sqlite";
+import * as sqliteVec from "sqlite-vec";
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { EMBED_DIM } from "./embedding.ts";
 
 export const VERSION = "7.1.0";
 export const REAL_STATE_DIR = join(homedir(), ".local", "state", "carliber-memory");
@@ -33,7 +35,8 @@ export function getDb(): DatabaseSync {
   if (conn) return conn;
   assertSandbox();
   mkdirSync(STATE_DIR, { recursive: true });
-  const db = new DatabaseSync(DB_PATH);
+  const db = new DatabaseSync(DB_PATH, { allowExtension: true });
+  sqliteVec.load(db); // 加载失败(平台包缺失)= 环境故障, 响亮报错不降级
   db.exec("PRAGMA journal_mode=WAL");
   db.exec("PRAGMA synchronous=NORMAL");
   db.exec("PRAGMA busy_timeout=5000");
@@ -90,6 +93,12 @@ function migrate(db: DatabaseSync): void {
   db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, val TEXT)");
   db.exec("INSERT OR IGNORE INTO meta(key, val) VALUES ('schema_version', '7')");
   db.exec("UPDATE meta SET val = '7' WHERE key = 'schema_version'");
+  // v7.3 语义向量: embeddings 溯源表 + vec0 虚拟表(rowid 对齐; vec0 rowid 不能用 ? 绑定, 插入一律字面量)
+  db.exec(`CREATE TABLE IF NOT EXISTS embeddings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, ref TEXT NOT NULL,
+    scope TEXT, text TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS ix_embeddings_ref ON embeddings(kind, ref)");
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS embeddings_vec USING vec0(embedding float[${EMBED_DIM}])`);
 }
 
 export function now(): string { return new Date().toISOString(); }

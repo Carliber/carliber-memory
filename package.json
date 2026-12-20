@@ -16,7 +16,8 @@
     "docs"
   ],
   "scripts": {
-    "test": "./run-tests.sh"
+    "test": "./run-tests.sh",
+    "download-models": "node download-models.mjs"
   },
   "dsh": {
     "bundle": {
@@ -24,6 +25,7 @@
     }
   },
   "dependencies": {
-    "@huggingface/transformers": "^4.3.2"
+    "@huggingface/transformers": "^4.3.2",
+    "sqlite-vec": "^0.1.10-alpha.4"
   }
 }
