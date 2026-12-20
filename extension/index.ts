@@ -394,6 +394,11 @@ export default function (pi: ExtensionAPI) {
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
+    // 恢复会话: 身份=本会话还接手的活跃任务的项目(无则空; 新会话进来为空, 首次 add(now)/continue 才定)
+    {
+      const mine = sessionCurrentTasks(key, process.pid).find((t) => t.status === "active");
+      state.projectId = mine?.projectId ?? null;
+    }
     try { c.ui?.setWidget?.("carliber-dock", undefined); } catch { /* 已被宿主 resetExtensionUI 清除 */ }
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear(); unregRemindCount = 0;
     autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";
@@ -499,7 +504,7 @@ export default function (pi: ExtensionAPI) {
     runToolNames = new Set();
     let res: OpenSectionResult | null = null;
     try {
-      res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd, pid: process.pid });
+      res = buildOpenSection({ scope: st.scope, sessionKey: st.sessionKey, cwd: st.cwd, pid: process.pid, projectId: st.projectId });
     } catch (err) { res = null; try { logAction(st.scope, "load_fail", `装载段编译失败: ${String(err).slice(0, 80)}`); } catch { /* 库层故障 */ } }
     if (res) {
       if (e.systemPromptOptions?.sections) {
@@ -712,6 +717,12 @@ export default function (pi: ExtensionAPI) {
       const key = state?.sessionKey ?? "ephemeral";
       const wm = c?.model?.id ?? writerModel();
       const text = executeTaskAction(params, { key, cwd, writerModel: wm, pid: process.pid });
+      // 会话身份=当前执行任务的项目(用户拍板流程: 需求→判断项目→生成任务→执行→划掉):
+      // add(now)/continue 随新任务项目; done/suspend/cancel 后回落本会话下一活跃任务, 无则空; 不从路径/cwd/历史链推导
+      if (state) {
+        const mine = sessionCurrentTasks(state.sessionKey, process.pid).find((t) => t.status === "active");
+        state.projectId = mine?.projectId ?? null;
+      }
       refreshTaskUi(c);
       return { content: [{ type: "text", text }], details: {} };
     },

@@ -23,7 +23,7 @@ function modelPresent(): boolean {
   return existsSync(join(homedir(), ".local", "share", "carliber-memory", "models", "bge-reranker-base"));
 }
 
-export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd: string; pid?: number; budget?: number }): OpenSectionResult {
+export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd: string; pid?: number; projectId?: number | null; budget?: number }): OpenSectionResult {
   const resident = listResidentLessons(opts.scope);
   const hand = buildHandoffText({ cwd: opts.cwd, scope: opts.scope, excludeKey: opts.sessionKey });
   const facts = factsBudgeted(opts.scope);
@@ -34,7 +34,7 @@ export function buildOpenSection(opts: { scope: string; sessionKey: string; cwd:
   const conflicts = listConflicts(opts.scope).length;
   const pending = pendingActionLines(opts.scope, 5);
   const snapshot: Snapshot = {
-    fingerprint: buildTag(), resident, projectLine: projectLoadLine(opts.cwd, opts.scope), handoffText: hand.text, facts,
+    fingerprint: buildTag(), resident, projectLine: projectLoadLine(opts.cwd, opts.scope, opts.projectId), handoffText: hand.text, facts,
     diary: diary.map((d) => ({ ...d })), counts, conflicts, pending,
     semanticOff: !modelPresent(),
   };

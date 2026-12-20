@@ -172,19 +172,12 @@ const fileNew = join(dir, "new-never-existed.ts");
   t("SessionState 坏快照 -> 全新状态", bad.sessionKey === "x" && bad.turnActions.length === 0);
 }
 
-// 会话身份跟随实际写入(用户拍板 b): edit/write 路径 → resolveProject → state.projectId; 进会话为空, 不从 cwd/任务推导
+// 会话身份=当前执行任务的项目(用户拍板流程: 需求→模型判断项目→生成任务→执行→划掉): 写文件路径不碰身份; add(now)/continue 随任务, 收口后回落下一活跃任务
 {
-  const SCOPE = await import("../extension/core/scope.ts");
-  const daoId = SCOPE.upsertProject("daojian2", { paths: ["E:/23172/Documents/deepseek-harness/default-workspace/daojian2"] });
-  const cmId = SCOPE.upsertProject("carliber-memory", { paths: ["E:/project/carliber-memory"] });
   const s = O.newSessionState("kIdent", "C:/not-a-project", "none");
-  t("身份: 进会话为空(cwd 不推导)", s.projectId === null);
+  t("身份: 进会话为空(不从 cwd 推)", s.projectId === null);
   O.observeToolStart(s, "write", { path: "E:/project/carliber-memory/extension/core/observe.ts", content: "x" });
-  t("身份: write 项目内路径 → 身份跟随", s.projectId === cmId, `实际 ${s.projectId} 预期 ${cmId}`);
-  O.observeToolStart(s, "write", { path: "E:/23172/Documents/deepseek-harness/default-workspace/daojian2/some-file.txt", content: "x" });
-  t("身份: 换项目写入 → 身份跟随切换", s.projectId === daoId, `实际 ${s.projectId} 预期 ${daoId}`);
-  O.observeToolStart(s, "read", { path: "E:/project/carliber-memory/README.md" });
-  t("身份: read 不碰身份(只跟写入)", s.projectId === daoId);
+  t("身份: 写文件路径不碰身份(身份只随任务)", s.projectId === null);
 }
 
 console.log(`\nobserve: ${pass} passed, ${fail} failed`);

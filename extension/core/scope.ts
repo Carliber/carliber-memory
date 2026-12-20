@@ -167,11 +167,14 @@ export function classifyProject(title: string): Project | null {
 
 // ---------- v7: 装载段项目行 + project 工具 ----------
 
-/** [项目台账] 载入行(≤200 字): 当前项目或未注册提示 + 全量项目数; 超预算自裁描述/又名/路径, 绝不丢当前项目行 */
-export function projectLoadLine(cwd: string, scope: string): string {
+/** [项目台账] 载入行(≤200 字): 当前项目或未注册提示 + 全量项目数; 超预算自裁描述/又名/路径, 绝不丢当前项目行
+ * 当前项目判定优先级(用户拍板: 会话身份跟实际写入): 会话 projectId(观察器跟随实际编辑所属项目) > 开局 scope > cwd 归类 */
+export function projectLoadLine(cwd: string, scope: string, projectId?: number | null): string {
   const projects = listProjects();
   const total = `[项目台账] 共 ${projects.length} 个项目(完整 /projects)`;
-  const proj = projects.find((p) => scope === `p:${p.id}`) ?? resolveProject(cwd);
+  const proj = (projectId != null ? projects.find((p) => p.id === projectId) : undefined)
+    ?? projects.find((p) => scope === `p:${p.id}`)
+    ?? resolveProject(cwd);
   if (!proj) return `${total}\n当前目录未注册项目 — 用户告知项目名后 project add/update`;
   const others = proj.names.filter((n) => n !== proj.slug);
   const base = `当前项目: ${proj.slug} [${proj.kind}]`;
