@@ -388,16 +388,20 @@ export default function (pi: ExtensionAPI) {
     } catch { /* 忽略 */ }
   };
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     const c = ctx as unknown as PiCtx;
+    const reason = (event as { reason?: string }).reason;
     const cwd = String(c.cwd ?? process.cwd());
     let key: string | null = null;
     try { key = sessionKeyFromFile(c.sessionManager?.getSessionFile?.() ?? null); } catch { key = null; }
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
-    // 恢复会话: 身份读 sessions 表 focus 持久值(模型判断切换时写入); 新会话/无 focus 值为空——不从 cwd/任务推导
-    {
+    // 身份: /new 强制置空(用户拍板 2026-12-20「new 的时候置空项目」; 防库残留/键碰撞); 压缩不发 session_start, 同会话 state 原样保留(「压缩的时候不动")
+    // resume/startup: 读 sessions 表 focus 持久值(模型判断切换时写入)——不从 cwd/任务推导
+    if (reason === "new") {
+      state.projectId = null;
+    } else {
       const row = getDb().prepare("SELECT project_id FROM sessions WHERE session_key = ?").get(key) as { project_id: number | null } | undefined;
       state.projectId = row?.project_id ?? null;
     }

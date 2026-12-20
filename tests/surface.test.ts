@@ -59,6 +59,7 @@ const indexSrc = readFileSync(join(root, "index.ts"), "utf8");
 const textsSrc = readFileSync(join(coreDir, "texts.ts"), "utf8");
 const toolNames = [...indexSrc.matchAll(/pi\.registerTool\(\{\s*name:\s*"([^"]+)"/g)].map((m) => m[1]);
 t("A1: 工具恰 10 个且名字齐全", toolNames.length === 10 && ["task", "project", "retain", "recall", "forget", "resolve", "diary", "memorize-lesson", "context_note", "context_compact"].every((n) => toolNames.includes(n)), toolNames.join(","));
+t("A1: /new 置空会话身份(session_start reason=new 分支, 用户拍板 2026-12-20)", /reason === "new"/.test(indexSrc) && /state\.projectId = null/.test(indexSrc));
 const cmdNames = [...textsSrc.matchAll(/pi\.registerCommand\("([^"]+)"/g)].map((m) => m[1]);
 t("A1: 命令恰 5 个查看类", cmdNames.length === 5 && ["tasks", "projects", "memory", "worklog", "context"].every((n) => cmdNames.includes(n)), cmdNames.join(","));
 t("A1: 会话上下文独立 section + 内核渲染", indexSrc.includes('sections["carliber-context"]') && indexSrc.includes("renderContextSection("));
