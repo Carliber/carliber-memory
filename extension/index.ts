@@ -27,7 +27,7 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionProject, sessionTaskSnap, taskCountsText, taskStaleMessage, taskUnregisteredMessage, type TaskSnap } from "./core/tasks.ts";
+import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionTaskSnap, taskCountsText, taskStaleMessage, taskUnregisteredMessage, type TaskSnap } from "./core/tasks.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
@@ -285,11 +285,6 @@ export default function (pi: ExtensionAPI) {
     } catch { /* widget 失败不阻断 */ }
   };
 
-  /** 会话当前项目独立于任务(用户拍板): 任务动作不碰会话身份; 身份源见 sessionProject 的显式/话题通道 */
-  const syncSessionProject = (): void => {
-    if (state) state.projectId = sessionProject(state.sessionKey, process.pid, state.cwd);
-  };
-
   const refreshTaskUi = (c: PiCtx | undefined): void => {
     try {
       if (!c?.hasUI || !c.ui?.setWidget) return;
@@ -399,7 +394,6 @@ export default function (pi: ExtensionAPI) {
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
-    syncSessionProject();   // 会话项目身份开局即定(回落链: 任务历史→日记→cwd; 没任务也挂项目)
     try { c.ui?.setWidget?.("carliber-dock", undefined); } catch { /* 已被宿主 resetExtensionUI 清除 */ }
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear(); unregRemindCount = 0;
     autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";

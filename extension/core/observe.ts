@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { INJECT_PREFIX_RE } from "./base.ts";
 import { listActiveLessons, quotaFor, recordHit, type Lesson } from "./lessons.ts";
 import { sessionHasTask } from "./tasks.ts";
+import { resolveProject } from "./scope.ts";
 
 export const CORRECTION_RE = /你妈|傻逼|放屁|尼玛|他妈的|不是让你|谁让你|我不是说过|说了多少次|跟你说过|为什么还是|不对|你为什么不|又.{0,6}(?:错|忘|漏|犯|搞砸)|谁提的|应合|不要猜|别猜|乱猜|有病吗|说什么呢|让你.{0,6}了吗/;
 export const IRREVERSIBLE_RE = /rm -rf|svn delete|git rm|git push|drop table|truncate|delete from|update \w+ set|pkill|kill -9|redis-cli (del|flush)|format|mkfs|dd if=/i;
@@ -187,6 +188,9 @@ export function observeToolStart(state: SessionState, tool: string, args: unknow
       const m = new Map(det.editStreaks);
       m.set(p, (m.get(p) ?? 0) + 1);
       det.editStreaks = [...m];
+      // 会话身份跟随实际写入(用户拍板 b): 身份=正在改的代码所属项目; 不从 cwd/任务链推导, 进会话为空
+      const proj = resolveProject(p);
+      if (proj) state.projectId = proj.id;
     }
   }
   if (tool === "task" || tool === "todo_write") det.sawTaskCall = true;
