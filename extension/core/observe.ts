@@ -189,7 +189,8 @@ export function observeToolStart(state: SessionState, tool: string, args: unknow
       m.set(p, (m.get(p) ?? 0) + 1);
       det.editStreaks = [...m];
       // 会话身份跟随实际写入(用户拍板 b): 身份=正在改的代码所属项目; 不从 cwd/任务链推导, 进会话为空
-      const proj = resolveProject(p);
+      // 注: p 已 toLowerCase(去重统计用); 身份匹配用原始大小写路径(项目 paths 前缀区分大小写盘符)
+      const proj = resolveProject(String(a?.path ?? ""));
       if (proj) state.projectId = proj.id;
     }
   }
