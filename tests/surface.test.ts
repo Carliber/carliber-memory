@@ -62,7 +62,7 @@ t("A1: 工具恰 10 个且名字齐全", toolNames.length === 10 && ["task", "pr
 const cmdNames = [...textsSrc.matchAll(/pi\.registerCommand\("([^"]+)"/g)].map((m) => m[1]);
 t("A1: 命令恰 5 个查看类", cmdNames.length === 5 && ["tasks", "projects", "memory", "worklog", "context"].every((n) => cmdNames.includes(n)), cmdNames.join(","));
 t("A1: 会话上下文独立 section + 内核渲染", indexSrc.includes('sections["carliber-context"]') && indexSrc.includes("renderContextSection("));
-t("A1: 轮间压缩接线(agent_settled -> ctx.compact)", indexSrc.includes('pi.on("agent_settled"') && indexSrc.includes("ctx.compact("));
+t("A1: 插件不发起压缩(无 ctx.compact 调用; 压缩由用户 /compact 或 pi 原生执行)", !indexSrc.includes("ctx.compact("));
 t("A1: 不接管摘要(session_before_compact 不返回 compaction)", !/compaction:\s*\{/.test(indexSrc));
 t("A1: 无审批/待审命令", !/registerCommand\("(approve|reject|lesson|pending|noise|useful)/.test(textsSrc + indexSrc));
 t("A1: 宿主只接线(无阈值/正则判定逻辑)", !/quotaFor|titleSimilar|CORRECTION_RE|isVaguePattern|threshold/i.test(indexSrc));

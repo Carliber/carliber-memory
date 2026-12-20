@@ -46,7 +46,6 @@ import {
 const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
 const HANDOFF_IDLE_MS = 10 * 60 * 1000;
 
-let pendingCompact = false;
 // 任务浮层/面板会话态(行结构在 core/panel.ts)
 let panel: PanelState = newPanelState();
 let dockKey = "";
@@ -63,7 +62,6 @@ let unregRemindCount = 0;
 const remindedTasks = new Set<number>();
 // 终端行数: 由 dock 的 visible(tw, th) 回调每帧更新(宿主每个渲染周期都调); 40 = 未知时的常见值
 let termRows = 40;
-let compactInstructions: string | undefined;
 // 压缩看门狗: 任意压缩路径超 60s 未完成(网络/429 重试长尾)时提前告知 Esc 自救
 let compactWatchdog: ReturnType<typeof setTimeout> | undefined;
 // 自主模式(判定在 core/autonomy.ts): 右下角浮层开关 + 空闲时检测「是否继续」自动注入
@@ -406,8 +404,6 @@ export default function (pi: ExtensionAPI) {
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear(); unregRemindCount = 0;
     autonomyOn = getAutonomy(); autoChain = 0; autoBusy = false; chainNotified = false; lastAssistantText = "";
     thinkLangRemind = false;
-    pendingCompact = false;
-    compactInstructions = undefined;
     lastHandoffAt = 0;
     sessionStartMs = Date.now();
     currentModel = c.model?.id;
@@ -436,8 +432,6 @@ export default function (pi: ExtensionAPI) {
     if (e.model?.id) currentModel = e.model.id;
   });
   pi.on("session_compact", async (_event, ctx) => {
-    pendingCompact = false;
-    compactInstructions = undefined;
     if (compactWatchdog) { clearTimeout(compactWatchdog); compactWatchdog = undefined; }
     lastAssistantText = ""; // 压缩后旧 assistant 文本作废: 防自主判定用压缩前残留误推
     if (!state) return;
@@ -471,8 +465,6 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_compact_failed", async (event, ctx) => {
     if (state) state.compacting = false;
-    pendingCompact = false;
-    compactInstructions = undefined;
     if (compactWatchdog) { clearTimeout(compactWatchdog); compactWatchdog = undefined; }
     const e = event as { aborted?: boolean; errorMessage?: string };
     if (!e.aborted) {
@@ -480,23 +472,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // 轮间压缩: context_compact 只置位, 本轮 run 完全结束后在安全点执行
-  pi.on("agent_settled", async (_event, ctx) => {
-    if (!state || !pendingCompact || state.compacting) return;
-    pendingCompact = false;
-    state.compacting = true;
-    const instr = compactInstructions;
-    compactInstructions = undefined;
-    ctx.compact({
-      customInstructions: instr,
-      onComplete: () => { if (state) state.compacting = false; },
-      onError: (error) => {
-        if (state) state.compacting = false;
-        try { ctx.ui.notify(`carliber-memory: 压缩失败: ${error.message}`, "error"); } catch { /* 忽略 */ }
-      },
-    });
-  });
-
+  // 压缩不再由插件发起(用户拍板): 插件只保留压缩期间的状态与看门狗提示, 压缩动作由用户 /compact 或 pi 原生自动压缩执行
   // 每 run 开始: 用户消息处理 + 装载段(含衔接/常驻/推送) + 台账段
   pi.on("before_agent_start", async (event, ctx) => {
     autoBusy = false; // 新 run 已开始, 注入去重 guard 使命完成
@@ -562,7 +538,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (event, ctx) => {
     const aborted = (event as { aborted?: boolean }).aborted === true;
     if (aborted) { lastAssistantText = ""; return; }
-    if (!autonomyOn || autoBusy || !state || pendingCompact || state.compacting) return;
+    if (!autonomyOn || autoBusy || !state || state.compacting) return;
     if (autoChain >= AUTONOMY_MAX_CHAIN) {
       if (!chainNotified) {
         chainNotified = true;
@@ -938,16 +914,15 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "context_compact",
     label: "压缩上下文",
-    description: "由你自己决定何时压缩当前会话上下文; 调用后本轮结束会在轮间自动压缩(不打断当前任务, 无需用户操作); 摘要由 pi 原生完成; 压缩完成后你用 context_note 保存的重要内容会自动注入回上下文; 要保留的细节先 context_note add 再调用本工具; 三档递进(绝对 tokens, 装载段预算行会动态报档): 过 200k 开始准备(规划收口点, 关键细节先存档), 过 350k 软上限(最好不超过, 找自然断点压缩), 超 500k 硬警告(立即压缩); instructions 可选, 写本次摘要特别要保留的重点",
+    description: "向用户提议压缩当前会话上下文(插件不发起压缩动作, 压缩由用户 /compact 或 pi 原生自动压缩执行); 要保留的细节先 context_note add, 压缩后会自动注入回上下文; 三档递进(绝对 tokens, 装载段预算行会动态报档): 过 200k 开始准备(规划收口点, 关键细节先存档), 过 350k 软上限(最好不超过, 建议用户 /compact), 超 500k 硬警告(立即建议用户 /compact); instructions 可选, 写给用户看的本次摘要重点建议",
     parameters: Type.Object({
       instructions: Type.Optional(Type.String({ description: "可选: 本次摘要特别要保留的重点" })),
     }),
-    promptSnippet: "context_compact(instructions?): 自行决定压缩时机 (轮间执行, 不打断任务)",
+    promptSnippet: "context_compact(instructions?): 向用户提议压缩(插件不发起, 用户 /compact)",
     async execute(_id, params) {
-      if (state?.compacting) return { content: [{ type: "text", text: "压缩正在进行中, 无需重复调用。" }], details: {} };
-      pendingCompact = true;
-      compactInstructions = params.instructions?.trim() || undefined;
-      return { content: [{ type: "text", text: "已安排轮间压缩: 本轮结束后自动执行, 不打断当前工作; 压缩完成后你保存的重要内容会自动注入回上下文。" }], details: {} };
+      const instr = params.instructions?.trim();
+      const msg = `已向用户提议压缩${instr ? `(重点建议: ${instr})` : ""}; 压缩动作由用户 /compact 执行(插件不发起); 要保留的细节先 context_note add。`;
+      return { content: [{ type: "text", text: msg }], details: {} };
     },
   });
 
