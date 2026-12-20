@@ -306,8 +306,8 @@ v6 骨架(纯函数内核 + records/events 单库 + 三宿主薄壳)成立, 不�
 - **STORED 生成列**把 data JSON 关键字段展开成真列(查询直接 `SELECT goal, priority FROM tasks`): tasks(goal/priority/steps/session_keys/project_id/creator_key/owner_pid/done_at) facts(tags/valid_until/inject/origin/supersedes_of) diaries(minutes/task_id/local_date/session_key/project_id) lessons(severity/delivery/origin/trigger/promoted_at/critical_candidate) projects(ptype←'$.kind'/names/paths/repo/cwd) notes(session_key←'$.sessionKey' 驼峰键/cwd)。数组类列为 JSON 文本; **data 列仍是唯一事实源**, 生成列只读派生。
 - store.ts 路由: tableOfKind(白名单, 未知 kind 抛错)+ kindOfId(id 首字符 T/f/d/l/p/n); insertRec/getRec/listRecs/updateRec/counterInc/revertLast 全部路由, **上层接口与 Rec 结构零改动**(上层 facts/lessons/tasks/scope/context 全不动)。listRecs 去 kind WHERE(表名即 kind)。
 - events 表不动(record_id 前缀路由); 计数器 counters 留 JSON 列(内部记账非查询字段)。
-- 迁移: migrate 检测 records 存在→BEGIN/COMMIT 原子段 INSERT SELECT 六表→DROP records/旧索引; 未知 kind 响亮中止不静默丢行(zombie.test.ts); schema_version=8。
+- 迁移(两阶段): migrate 检测 records 存在→BEGIN/COMMIT 原子段 INSERT SELECT 六表; 未知 kind 响亮中止不静默丢行(zombie.test.ts); schema_version=8。**阶段1**=首次新连接只拷贝+打 meta 标记 records_migrated_at, 旧 records 表保留(旧 pi 进程旧代码还在写它, 当场 DROP 会让它们炸); **阶段2**=下一次新连接(closeDb 重连后 getDb)差量补拷后才 DROP records/旧索引+消标记。差量=新表优先: 只带走新表缺失的行(旧进程过渡期插入的新 id), 旧进程对已有行的改动视为被新会话覆盖(INSERT OR REPLACE 会把旧值盖回新表、回滚新连接变更, 弃用)。
 - 索引: 每表 (scope,status) + notes(session_key 高频会话注入查询)。
-- **迁移后旧连接风险**: 拆表落地后旧 pi 进程持有旧 schema 连接再写 records 会 no such table 报错——真库迁移时机=新进程首次 getDb(用户 /reload 或临时 pi 触发); 旧会话封笔不再调 carliber 写工具。
+- **迁移后旧连接风险**: 拆表落地后旧 pi 进程持有旧 schema 连接再写 records 会 no such table 报错——真库迁移时机=新进程首次 getDb(用户 /reload 或临时 pi 触发); 旧会话封笔不再调 carliber 写工具。两阶段把这个风险留成安全窗口: 阶段1 后旧进程照常写 records 不炸, 阶段2 差量带走它们的写入。
 
-**验收 A47-A68**: tests/migrate.test.ts(21: 六表建立/records 移除/生成列展开(含驼峰键)/行数无损/路由往返/updateRec/counterInc/revertLast 跨表回放/未知 kind+前缀抛错)+ zombie.test.ts(未知 kind 原子中止)。lessons.test.ts 裸 SQL 5 处同步改分表。全量 13 组文件 ALL PASSED。
+**验收 A47-A68**: tests/migrate.test.ts(26: 六表建立/阶段1 旧表保留+标记/生成列展开(含驼峰键)/行数无损/路由往返/updateRec/counterInc/revertLast 跨表回放/未知 kind+前缀抛错/阶段2 差量带走过渡期写入+旧表让位+标记消+新表优先无伤)+ zombie.test.ts(未知 kind 原子中止)。lessons.test.ts 裸 SQL 5 处同步改分表。全量 13 组文件 ALL PASSED。

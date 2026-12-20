@@ -45,6 +45,11 @@ export function getDb(): DatabaseSync {
   return conn;
 }
 
+/** 关闭当前连接(下一次 getDb 重连+重跑 migrate); 测试与宿主显式换轨用 */
+export function closeDb(): void {
+  if (conn) { try { conn.close(); } finally { conn = null; } }
+}
+
 /** v7.4 物理分表: 六类记录各一张表(通用列 + STORED 生成列把 data JSON 关键字段展开成真列); 原生列 = data 唯一事实源 */
 export const KIND_TABLES: Record<string, string> = {
   task: "tasks", fact: "facts", diary: "diaries", lesson: "lessons", project: "projects", note: "notes",
@@ -82,20 +87,30 @@ function migrate(db: DatabaseSync): void {
     ${GEN("session_key", "$.sessionKey", "TEXT")}, ${GEN("cwd", "$.cwd", "TEXT")})`);
   for (const t of Object.values(KIND_TABLES)) db.exec(`CREATE INDEX IF NOT EXISTS ix_${t}_scope ON ${t}(scope, status)`);
   db.exec("CREATE INDEX IF NOT EXISTS ix_notes_session ON notes(session_key)");
-  // 旧库迁移: records 单表 → 六表(原子事务; 未知 kind 响亮报错不静默丢行; 迁毕 DROP records)
+  // 旧库迁移(两阶段): 阶段1 拷贝到六表但【旧表保留】(旧 pi 进程旧代码还在读写 records, 当场 DROP 会让它们炸);
+  // 阶段2 = 下一次新代码连接(用户已 reload)差量补拷(INSERT OR REPLACE 带走旧连接过渡期写入)后才 DROP。
+  db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, val TEXT)");
   const hasRecords = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='records'").get();
   if (hasRecords) {
     const kinds = (db.prepare("SELECT DISTINCT kind FROM records").all() as unknown as Array<{ kind: string }>).map((r) => r.kind);
     const unknown = kinds.filter((k) => !KIND_TABLES[k]);
     if (unknown.length) throw new Error(`[carliber-memory] 迁移中止: records 含未知 kind ${JSON.stringify(unknown)}(白名单 ${Object.keys(KIND_TABLES).join("/")}), 先人工确认再迁`);
+    const phase2 = !!db.prepare("SELECT val FROM meta WHERE key = 'records_migrated_at'").get();
     db.exec("BEGIN");
     try {
+      // 差量=新表优先: 只带走新表缺失的行(旧进程过渡期插入的新 id); 旧进程对已有行的改动
+      // 视为被新会话覆盖(INSERT OR REPLACE 会把旧值盖回新表、回滚新连接变更, 不用)
       for (const [k, t] of Object.entries(KIND_TABLES)) {
         db.exec(`INSERT INTO ${t} (id, scope, status, title, body, data, counters, created_at, updated_at, version)
-          SELECT id, scope, status, title, body, data, counters, created_at, updated_at, version FROM records WHERE kind = '${k}'`);
+          SELECT id, scope, status, title, body, data, counters, created_at, updated_at, version FROM records WHERE kind = '${k}' AND id NOT IN (SELECT id FROM ${t})`);
       }
-      db.exec("DROP TABLE records");
-      db.exec("DROP INDEX IF EXISTS ix_records_kind_scope");
+      if (phase2) {
+        db.exec("DROP TABLE records");
+        db.exec("DROP INDEX IF EXISTS ix_records_kind_scope");
+        db.prepare("DELETE FROM meta WHERE key = 'records_migrated_at'").run();
+      } else {
+        db.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES ('records_migrated_at', ?)").run(now());
+      }
       db.exec("COMMIT");
     } catch (e) { db.exec("ROLLBACK"); throw e; }
   }

@@ -48,7 +48,8 @@ function t(name: string, ok: boolean, extra = "") {
 const db = B.getDb();
 const tbl = (n: string) => !!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(n);
 t("mig: 六张物理表建立", ["tasks", "facts", "diaries", "lessons", "projects", "notes"].every(tbl));
-t("mig: records 单表已移除", !tbl("records"));
+t("mig: 阶段1 records 表保留(两阶段首连只拷贝)", tbl("records"));
+t("mig: 阶段1 迁移标记 records_migrated_at 在", !!db.prepare("SELECT val FROM meta WHERE key = 'records_migrated_at'").get());
 t("mig: schema_version=8", (db.prepare("SELECT val FROM meta WHERE key='schema_version'").get() as { val: string }).val === "8");
 t("mig: events 表保留(事件源不断)", Number((db.prepare("SELECT COUNT(*) c FROM events").get() as { c: number }).c) === 1);
 
@@ -86,6 +87,22 @@ const r2 = ST.insertRec({ id: "T99", kind: "task", scope: "p:1", title: "新任�
 t("route: insertRec 写入分表(生成列即时生效)", r2.id === "T99" && db.prepare("SELECT goal, priority FROM tasks WHERE id='T99'").get().goal === "新目标" && Number(db.prepare("SELECT priority FROM tasks WHERE id='T99'").get().priority) === 7);
 t("route: 未知 kind 响亮抛错", (() => { try { ST.insertRec({ id: "z:1", kind: "zombie", scope: "none", title: "x" }); return false; } catch { return true; } })());
 t("route: 未知前缀 id 路由抛错", (() => { try { ST.getRec("z:9"); return false; } catch { return true; } })());
+
+// ---------- 阶段2: 旧连接过渡期写入 → closeDb 重连 → 差量补拷 + 旧表让位 ----------
+{
+  const oldConn = new DatabaseSync(oldDb); // 模拟旧 pi 进程(旧代码仍写 records)
+  oldConn.prepare("INSERT INTO records(id, kind, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,?,?)").run("T2", "task", "p:1", "queued", "过渡期写入", "旧连接写的", JSON.stringify({ goal: "旧连接写的", priority: 1 }), "{}", "2026-12-20T00:00:00Z", 1);
+  oldConn.close();
+}
+B.closeDb();
+const db2 = B.getDb(); // 新连接触发阶段2: 差量补拷 + 旧表让位 + 消标记
+const tbl2 = (n: string) => !!db2.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(n);
+const t2row = db2.prepare("SELECT title, goal FROM tasks WHERE id='T2'").get() as Record<string, unknown>;
+t("mig: 阶段2 差量带走过渡期写入(T2 入 tasks)", Number((db2.prepare("SELECT COUNT(*) c FROM tasks").get() as { c: number }).c) === 3 && t2row?.title === "过渡期写入" && t2row?.goal === "旧连接写的");
+t("mig: 阶段2 重连后 records 让位(换轨完成)", !tbl2("records"));
+t("mig: 阶段2 迁移标记消了", !db2.prepare("SELECT val FROM meta WHERE key = 'records_migrated_at'").get());
+const t1v = db2.prepare("SELECT title, version FROM tasks WHERE id='T1'").get() as Record<string, unknown>;
+t("mig: 阶段2 原数据无伤(新表优先, 旧值不回滚新连接变更)", t1v?.title === "拆表任务" && Number(t1v?.version) === 7);
 
 console.log(`\n=== migrate: ${pass} 通过 / ${fail} 失败 ===`);
 process.exit(fail ? 1 : 0);
