@@ -349,24 +349,22 @@ t("taskUnregistered: 有进行中任务 → 不提醒", T.taskUnregisteredMessag
 t("taskUnregistered: 提醒满 3 次 → 不再提醒(防刷屏)", T.taskUnregisteredMessage(["edit"], false, 3) === null);
 t("taskUnregistered: 空工具名集 → null", T.taskUnregisteredMessage([], false, 0) === null);
 
-// ---- 会话当前项目 + 排序上下文(当前项目是会话变量, 不读 cwd) ----
+// ---- 会话当前项目与任务分开(用户拍板): 身份只由 project focus 切换, sessionProject 回落链(任务/日记/cwd 推导)废弃 ----
 const pidSort = SC.upsertProject("sort-proj", { paths: ["/tmp/work/sort-proj"] });
 const pidOther = SC.upsertProject("sort-other", { paths: ["/tmp/work/sort-other"] });
-const kS = { key: "kSort", cwd: "/tmp/work/sort-proj/sub" };   // cwd 在 sort-proj 下; 新口径: 回落链会用到 cwd, 但会话历史优先
-t("sessionProject: 全新会话无历史+不传 cwd → null; 传 cwd → 回落 cwd 归类(没任务也挂项目)", T.sessionProject("kFresh1") === null && T.sessionProject("kFresh2", undefined, "/tmp/work/sort-other") === pidOther, `${T.sessionProject("kFresh1")}/${T.sessionProject("kFresh2", undefined, "/tmp/work/sort-other")}`);
+const kS = { key: "kSort", cwd: "/tmp/work/sort-proj/sub" };
 T.executeTaskAction({ action: "add", title: "排序-当前项目排队", when: "later", project: "sort-proj" }, kS);
 T.executeTaskAction({ action: "add", title: "排序-其他项目进行中", when: "now", project: "sort-other" }, { key: "kOther", cwd: "/tmp/x" });
 T.executeTaskAction({ action: "add", title: "排序-无项目排队", when: "later" }, kS);
 t("listTasks 不带上下文: 有项目的任务排在无项目之前", (() => { const rows = T.listTasks(undefined, false); const lastProj = rows.map((x) => x.projectId).lastIndexOf(pidSort); const firstNone = rows.findIndex((x) => x.projectId === null); return firstNone > lastProj; })());
 const mMine = T.executeTaskAction({ action: "add", title: "排序-本会话进行中", when: "now", project: "sort-proj" }, kS);
 const mineId = Number(/T(\d+)/.exec(mMine)?.[1]);
-t("sessionProject: 本会话进行中任务的项目 = 当前项目", /立即进行中/.test(mMine) && T.sessionProject("kSort") === pidSort, mMine);
 const ordered = T.listTasks(undefined, false, { key: "kSort", projectId: pidSort }).map((x) => x.title);
 const oi = (title: string) => ordered.indexOf(title);
 t("listTasks 排序: 本会话进行中置顶 → 当前项目任务 → 其他项目 → 无项目", oi("排序-本会话进行中") === 0 && oi("排序-当前项目排队") < oi("排序-其他项目进行中") && oi("排序-其他项目进行中") < oi("排序-无项目排队"), JSON.stringify(ordered.filter((x) => x.startsWith("排序-"))));
 t("listTasks 传 key 且不传 projectId: 仅本会话置顶, 无当前项目优先", (() => { const rows = T.listTasks(undefined, false, { key: "kSort" }).map((x) => x.title); return rows[0] === "排序-本会话进行中" && rows.indexOf("排序-其他项目进行中") < rows.indexOf("排序-当前项目排队"); })());
-T.executeTaskAction({ action: "suspend", id: mineId }, kS);
-t("suspend 后本会话无进行中 → 身份保留: 回落本会话最近任务(排队)的项目, 不回 null(没任务也要挂项目)", T.sessionProject("kSort") === pidSort);
+const suspText = T.executeTaskAction({ action: "suspend", id: mineId }, kS);
+t("suspend 后任务回排队(身份不随任务变——身份是会话变量只由 focus 切)", /挂起/.test(suspText), suspText);
 
 // ---- 接手标识 owner_pid: 死进程任务自动回待接手(进度保留) ----
 const kPid = "kPid"; const pidX = 4321; const pidY = 8765;

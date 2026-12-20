@@ -59,10 +59,10 @@ export function getSessionRow(key: string): SessionRow | undefined {
 }
 
 export function ensureSession(key: string, cwd: string, pid?: number): void {
-  const { projectId } = resolveScope(cwd);
-  getDb().prepare("INSERT OR IGNORE INTO sessions(session_key, cwd, project_id, started_at, dirty, material, pid) VALUES (?,?,?,?,1,'{}',?)").run(key, cwd, projectId, now(), pid ?? null);
-  // pid 传参时覆盖(COALESCE): pi -r resume 后新进程接管同 key, 立刻刷掉旧死 pid; 不带 pid 的调用(recordMaterial 等)保留旧值不碰它
-  getDb().prepare("UPDATE sessions SET cwd = ?, project_id = COALESCE(?, project_id), pid = COALESCE(?, pid) WHERE session_key = ?").run(cwd, projectId, pid ?? null, key);
+  // 会话 project_id 不从 cwd 推导(用户拍板): 开账写入 NULL, 只由 project focus(模型按用户需求判断)更新
+  getDb().prepare("INSERT OR IGNORE INTO sessions(session_key, cwd, project_id, started_at, dirty, material, pid) VALUES (?,?,?,?,1,'{}',?)").run(key, cwd, null, now(), pid ?? null);
+  // pid 传参时覆盖(COALESCE): pi -r resume 后新进程接管同 key, 立刻刷掉旧死 pid; 不带 pid 的调用(recordMaterial 等)保留旧值不碰它; project_id 只由 focus 更新
+  getDb().prepare("UPDATE sessions SET cwd = ?, pid = COALESCE(?, pid) WHERE session_key = ?").run(cwd, pid ?? null, key);
 }
 
 /** 三信号判活: key==本会话 / pid 探测(EPERM=活 ESRCH=死) / pid 空或死时: 已结账=死, 未结账且 jsonl 30min 更新=活(暂停中)。身份永远是 session_key, pid 不做身份防复用 */

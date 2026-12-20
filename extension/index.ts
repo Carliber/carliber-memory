@@ -845,7 +845,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_id, params) {
       const key = state?.sessionKey ?? "ephemeral";
       const cwd = state?.cwd ?? process.cwd();
-      const projectId = resolveScope(cwd).projectId;
+      const projectId = state?.projectId ?? null;   // 日记归属=会话当前项目(focus 值, 不从 cwd 推)
       return { content: [{ type: "text", text: diaryAction(params, { key, projectId, writerModel: writerModel() }) }], details: {} };
     },
   });

@@ -52,29 +52,8 @@ function setOwner(recId: string, ctx: TaskCtx, extraData: Record<string, unknown
 }
 
 /**
- * 会话的当前项目(2026-12-20 用户指令「没任务也要挂项目」): 有进行中任务 → 任务项目;
- * 归档/无任务不丢身份, 回落链: 本会话最近任务(任意状态, 含归档)的项目 → 本会话最近日记的项目 → cwd 归类(传 cwd 时)。
- * 是压缩后主线锾点之一: 身份丢失则压缩后只剩 cwd 误导方向。
+ * [废弃 2026-12-20 用户拍板「会话项目与任务分开」] 原回落链(任务→日记→cwd)已删; 会话身份只由 project focus(模型按用户需求判断)切换。
  */
-export function sessionProject(key: string, pid?: number, cwd?: string): number | null {
-  const active = sessionCurrentTasks(key, pid).find((t) => t.status === "active");
-  if (active?.projectId != null) return active.projectId;
-  // 回落 1: 本会话最近的任务(接手或创建, 任意状态, 含归档)的项目——任务干完, 项目身份仍在; 从最近往回找第一条有项目的(无项目任务不抹身份)
-  const mineTasks = listRecs("task").map(recToTask)
-    .filter((t) => t.sessionKeys.includes(key) || t.creatorKey === key);
-  for (let i = mineTasks.length - 1; i >= 0; i--) {
-    if (mineTasks[i].projectId != null) return mineTasks[i].projectId;
-  }
-  // 回落 2: 本会话最近的日记的项目
-  const diaries = listRecs("diary").map((r) => (r.data ?? {}) as { session_key?: string; project_id?: number | null });
-  for (let i = diaries.length - 1; i >= 0; i--) {
-    const d = diaries[i];
-    if (d.session_key === key && d.project_id != null) return Number(d.project_id);
-  }
-  // 回落 3: cwd 归类(无任何会话历史时的新会话)
-  if (cwd != null) { try { return resolveScope(cwd).projectId; } catch { return null; } }
-  return null;
-}
 
 /** 进程存活探测: process.kill(pid, 0) 抛 ESRCH=进程不存在; EPERM=存在(别用户进程) */
 function pidAlive(pid: number): boolean {
