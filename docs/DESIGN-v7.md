@@ -294,3 +294,20 @@ v6 骨架(纯函数内核 + records/events 单库 + 三宿主薄壳)成立, 不�
 - 宿主: pi(recall 工具 async 双路); dsh/zcode 保持同步关键词路(签名未变不退化, 升级待后续)。
 
 **验收 A34-A46**: tests/vec.test.ts(13: 建表/通道/KNN 改述/双类命中/scope/标记/独立召回)+ vec-off.test.ts(7: 断源降级/队列清空/写路径不炸)。全量 11 组文件 ALL PASSED。
+
+---
+
+## 8. v7.4 records 单表物理拆分(六表 + 生成列)
+
+**动机**: 用户打开 memory.db 直查, records 六类混一张表且字段藏在 data JSON 里——「分开」= 物理分表 + 字段真列(视图/间接方案被否, 降交付质量也被否)。
+
+**架构**(2026-12-20 实施):
+- 六张物理表: `tasks`/`facts`/`diaries`/`lessons`/`projects`/`notes`; 通用列(id/scope/status/title/body/data/counters/created_at/updated_at/version, 去掉 kind 列——kind 语义由表名承担)。
+- **STORED 生成列**把 data JSON 关键字段展开成真列(查询直接 `SELECT goal, priority FROM tasks`): tasks(goal/priority/steps/session_keys/project_id/creator_key/owner_pid/done_at) facts(tags/valid_until/inject/origin/supersedes_of) diaries(minutes/task_id/local_date/session_key/project_id) lessons(severity/delivery/origin/trigger/promoted_at/critical_candidate) projects(ptype←'$.kind'/names/paths/repo/cwd) notes(session_key←'$.sessionKey' 驼峰键/cwd)。数组类列为 JSON 文本; **data 列仍是唯一事实源**, 生成列只读派生。
+- store.ts 路由: tableOfKind(白名单, 未知 kind 抛错)+ kindOfId(id 首字符 T/f/d/l/p/n); insertRec/getRec/listRecs/updateRec/counterInc/revertLast 全部路由, **上层接口与 Rec 结构零改动**(上层 facts/lessons/tasks/scope/context 全不动)。listRecs 去 kind WHERE(表名即 kind)。
+- events 表不动(record_id 前缀路由); 计数器 counters 留 JSON 列(内部记账非查询字段)。
+- 迁移: migrate 检测 records 存在→BEGIN/COMMIT 原子段 INSERT SELECT 六表→DROP records/旧索引; 未知 kind 响亮中止不静默丢行(zombie.test.ts); schema_version=8。
+- 索引: 每表 (scope,status) + notes(session_key 高频会话注入查询)。
+- **迁移后旧连接风险**: 拆表落地后旧 pi 进程持有旧 schema 连接再写 records 会 no such table 报错——真库迁移时机=新进程首次 getDb(用户 /reload 或临时 pi 触发); 旧会话封笔不再调 carliber 写工具。
+
+**验收 A47-A68**: tests/migrate.test.ts(21: 六表建立/records 移除/生成列展开(含驼峰键)/行数无损/路由往返/updateRec/counterInc/revertLast 跨表回放/未知 kind+前缀抛错)+ zombie.test.ts(未知 kind 原子中止)。lessons.test.ts 裸 SQL 5 处同步改分表。全量 13 组文件 ALL PASSED。

@@ -5,8 +5,22 @@
  * 实质变更(创建/状态/合并等) payload 带完整 prev 快照, revertLast(recordId) 恢复到最近一次实质变更前 (§3.3 / P11);
  * 例外: 计数事件(record.counter)瘦身只带 field/delta 不带快照, revert 跳过计数恢复到上一条实质变更, 事件表不随命中膨胀。
  */
-import { getDb, now } from "./base.ts";
+import { getDb, KIND_TABLES, now } from "./base.ts";
 import { queueEmbed, recordEmbedText } from "./vec.ts";
+
+/** kind → 表名(白名单, 未知即环境故障抛错) */
+function tableOfKind(kind: string): string {
+  const t = KIND_TABLES[kind];
+  if (!t) throw new Error(`[carliber-memory] 未知记录 kind: ${kind}(表白名单 ${Object.keys(KIND_TABLES).join("/")})`);
+  return t;
+}
+/** id 前缀 → kind(v7.4 拆表后 getRec/updateRec/counterInc/revertLast 的路由键) */
+function kindOfId(id: string): string {
+  const m: Record<string, string> = { T: "task", f: "fact", d: "diary", l: "lesson", p: "project", n: "note" };
+  const k = m[id[0]];
+  if (!k) throw new Error(`[carliber-memory] 无法路由记录 id: ${id}(前缀不在 T/f/d/l/p/n)`);
+  return k;
+}
 
 /** 语义向量挂点: 文本未变时 queueEmbed 内部跳过 */
 function embedRecOnChange(r: Rec): void {
@@ -31,9 +45,9 @@ function parseJson(v: unknown, d: any): any {
   try { return v ? JSON.parse(String(v)) : d; } catch { return d; }
 }
 
-function rowToRec(r: Record<string, unknown>): Rec {
+function rowToRec(r: Record<string, unknown>, kind: string): Rec {
   return {
-    id: String(r.id), kind: String(r.kind), scope: String(r.scope), status: String(r.status),
+    id: String(r.id), kind, scope: String(r.scope), status: String(r.status),
     title: String(r.title), body: r.body == null ? null : String(r.body),
     data: parseJson(r.data, {}), counters: parseJson(r.counters, {}),
     created_at: String(r.created_at), updated_at: r.updated_at == null ? null : String(r.updated_at),
@@ -58,13 +72,14 @@ export function tx<T>(fn: () => T): T {
 }
 
 export function getRec(id: string): Rec | undefined {
-  const r = getDb().prepare("SELECT * FROM records WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-  return r ? rowToRec(r) : undefined;
+  const kind = kindOfId(id);
+  const r = getDb().prepare(`SELECT * FROM ${tableOfKind(kind)} WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+  return r ? rowToRec(r, kind) : undefined;
 }
 
 export function listRecs(kind: string, opts: { scopes?: string[]; statuses?: string[] } = {}): Rec[] {
-  const where = ["kind = ?"];
-  const params: unknown[] = [kind];
+  const where: string[] = [];
+  const params: unknown[] = [];
   if (opts.scopes && opts.scopes.length) {
     where.push(`scope IN (${opts.scopes.map(() => "?").join(",")})`);
     params.push(...opts.scopes);
@@ -73,8 +88,9 @@ export function listRecs(kind: string, opts: { scopes?: string[]; statuses?: str
     where.push(`status IN (${opts.statuses.map(() => "?").join(",")})`);
     params.push(...opts.statuses);
   }
-  const rows = getDb().prepare(`SELECT * FROM records WHERE ${where.join(" AND ")} ORDER BY rowid`).all(...params) as unknown as Record<string, unknown>[];
-  return rows.map(rowToRec);
+  const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+  const rows = getDb().prepare(`SELECT * FROM ${tableOfKind(kind)}${whereSql} ORDER BY rowid`).all(...params) as unknown as Record<string, unknown>[];
+  return rows.map((r) => rowToRec(r, kind));
 }
 
 export function appendEvent(input: {
@@ -110,8 +126,8 @@ export function insertRec(input: {
   };
   tx(() => {
     getDb().prepare(
-      "INSERT INTO records(id, kind, scope, status, title, body, data, counters, created_at, updated_at, version) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-    ).run(rec.id, rec.kind, rec.scope, rec.status, rec.title, rec.body, JSON.stringify(rec.data), JSON.stringify(rec.counters), rec.created_at, null, 1);
+      `INSERT INTO ${tableOfKind(rec.kind)}(id, scope, status, title, body, data, counters, created_at, updated_at, version) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    ).run(rec.id, rec.scope, rec.status, rec.title, rec.body, JSON.stringify(rec.data), JSON.stringify(rec.counters), rec.created_at, null, 1);
     appendEvent({
       type: input.eventType ?? "record.created", recordId: rec.id, scope: rec.scope,
       actor: input.actor ?? "system", payload: { prev: null, after: snapshotOf(rec) },
@@ -140,7 +156,7 @@ export function updateRec(
   };
   tx(() => {
     getDb().prepare(
-      "UPDATE records SET title=?, body=?, data=?, counters=?, status=?, scope=?, updated_at=?, version=? WHERE id=?",
+      `UPDATE ${tableOfKind(kindOfId(id))} SET title=?, body=?, data=?, counters=?, status=?, scope=?, updated_at=?, version=? WHERE id=?`,
     ).run(next.title, next.body, JSON.stringify(next.data), JSON.stringify(next.counters), next.status, next.scope, next.updated_at, next.version, id);
     appendEvent({
       type: meta.type, recordId: id, scope: next.scope, sessionKey: meta.sessionKey ?? null,
@@ -159,7 +175,7 @@ export function counterInc(id: string, field: string, delta = 1, extra: Record<s
   const c = { ...(cur.counters ?? {}) };
   c[field] = Number(c[field] ?? 0) + delta;
   tx(() => {
-    getDb().prepare("UPDATE records SET counters = ?, version = ? WHERE id = ?").run(JSON.stringify(c), prev.version + 1, id);
+    getDb().prepare(`UPDATE ${tableOfKind(kindOfId(id))} SET counters = ?, version = ? WHERE id = ?`).run(JSON.stringify(c), prev.version + 1, id);
     // 瘦身: 计数事件只记字段与增量(semanticToHit 依赖 field/snippet), 不带 prev/after 全量快照; revertLast 跳过计数事件恢复到上一条实质变更
     appendEvent({
       type: "record.counter", recordId: id, scope: cur.scope, actor: "system",
@@ -194,7 +210,7 @@ export function revertLast(id: string, actor = "user"): { ok: true; rec: Rec } |
   const p = parseJson(target.payload, {});
   const prev = p.prev as Rec | null;
   const nextVersion = cur.version + 1;
-  const targetRow = getDb().prepare("SELECT * FROM records WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  const targetRow = getDb().prepare(`SELECT * FROM ${tableOfKind(kindOfId(id))} WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
   if (!targetRow) return { ok: false, error: `无记录 ${id}` };
   const restored: Rec = prev
     ? {
@@ -206,7 +222,7 @@ export function revertLast(id: string, actor = "user"): { ok: true; rec: Rec } |
   tx(() => {
     if (prev) {
       getDb().prepare(
-        "UPDATE records SET scope=?, status=?, title=?, body=?, data=?, counters=?, updated_at=?, version=? WHERE id=?",
+        `UPDATE ${tableOfKind(kindOfId(id))} SET scope=?, status=?, title=?, body=?, data=?, counters=?, updated_at=?, version=? WHERE id=?`,
       ).run(restored.scope, restored.status, restored.title, restored.body, JSON.stringify(restored.data), JSON.stringify(restored.counters), restored.updated_at, restored.version, id);
     }
     appendEvent({

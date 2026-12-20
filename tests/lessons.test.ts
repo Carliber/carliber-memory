@@ -101,11 +101,11 @@ L.recordFailure(autoUp.id, "x");
 const ar1 = L.autoResident(scope);
 t("v7 常驻门槛: semantic failure≥1 不再自动常驻", !ar1.on.includes(autoUp.id) && L.getLesson(autoUp.id)!.delivery === "semantic");
 const autoDown = L.insertLesson({ title: "用户明确常驻不自动卸探针", advice: "先核对目标", severity: "medium", scope, origin: "correction", resident: true });
-getDb().prepare("UPDATE records SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 31 * 86400000).toISOString(), autoDown.id);
+getDb().prepare("UPDATE lessons SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 31 * 86400000).toISOString(), autoDown.id);
 const ar2 = L.autoResident(scope);
 t("用户明确要求(resident=true -> user_resident)的常驻不被 30 天自动卸", !ar2.off.includes(autoDown.id) && L.getLesson(autoDown.id)!.delivery === "always");
-getDb().prepare("INSERT INTO records(id, kind, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,?,1)")
-  .run("l:legacy-always", "lesson", scope, "active", "旧常驻自动卸探针", "先核对目标",
+getDb().prepare("INSERT INTO lessons(id, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,1)")
+  .run("l:legacy-always", scope, "active", "旧常驻自动卸探针", "先核对目标",
     JSON.stringify({ trigger: { type: "semantic" }, delivery: "always", severity: "medium", origin: "correction" }),
     JSON.stringify({ hit: 0, failure: 0, recall: 0 }), new Date(Date.now() - 31 * 86400000).toISOString());
 const ar3 = L.autoResident(scope);
@@ -113,8 +113,8 @@ t("无 user_resident 标记的旧常驻 30 天零 failure hit<5 -> 自动卸常�
 
 // ---- 装载预算 / 常驻不淘汰 ----
 for (let i = 0; i < 6; i++) {
-  getDb().prepare("INSERT INTO records(id, kind, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,?,1)")
-    .run(`l:manual-res-${i}`, "lesson", scope, "active", `常驻条目${i}`, "这是一条常驻行为准则建议文本".repeat(4),
+  getDb().prepare("INSERT INTO lessons(id, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,1)")
+    .run(`l:manual-res-${i}`, scope, "active", `常驻条目${i}`, "这是一条常驻行为准则建议文本".repeat(4),
       JSON.stringify({ trigger: { type: "semantic" }, delivery: "always", severity: "low", origin: "correction" }),
       JSON.stringify({ hit: 0, failure: 0, recall: 0 }), new Date().toISOString());
 }
@@ -123,14 +123,14 @@ t("常驻按预算装, 装不下报 hidden 不淘汰", rl.list.length >= 1 && rl
 
 // ---- 梳理: 死条归档 / 合并 / 语义转词面 ----
 const dead = L.insertLesson({ title: "三十天无命中死条", advice: "先核对目标", severity: "low", keywords: ["zzdead"], scope });
-getDb().prepare("UPDATE records SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 40 * 86400000).toISOString(), dead.id);
+getDb().prepare("UPDATE lessons SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 40 * 86400000).toISOString(), dead.id);
 const deadIds = L.sweepDeadLessons(scope);
 t("梳理: hit=0 age>30d 归档", deadIds.includes(dead.id) && L.getLesson(dead.id)!.status === "archived");
 
 const m1 = `l:manual-merge-1`; const m2 = `l:manual-merge-2`;
 for (const [id, title, hit] of [[m1, "语义合并甲条目丙丁", 1], [m2, "语义合并甲条目丙丁戊", 5]] as Array<[string, string, number]>) {
-  getDb().prepare("INSERT OR REPLACE INTO records(id, kind, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,?,1)")
-    .run(id, "lesson", scope, "active", title, "x", JSON.stringify({ trigger: { type: "semantic" }, delivery: "semantic", severity: "low", origin: "agent" }),
+  getDb().prepare("INSERT OR REPLACE INTO lessons(id, scope, status, title, body, data, counters, created_at, version) VALUES (?,?,?,?,?,?,?,?,1)")
+    .run(id, scope, "active", title, "x", JSON.stringify({ trigger: { type: "semantic" }, delivery: "semantic", severity: "low", origin: "agent" }),
       JSON.stringify({ hit, failure: 0, recall: 0 }), new Date().toISOString());
 }
 const sweepRes = L.lessonSweep(scope, true);

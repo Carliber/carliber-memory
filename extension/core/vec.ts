@@ -113,9 +113,13 @@ export function ensureBackfill(): void {
   void (async () => {
     try {
       const db = getDb();
-      // 1. records 五类(fact/diary/lesson/task/project)
+      // 1. records 五类(v7.4 拆表: UNION 五张物理表; note 不参与语义检索)
       const recs = db.prepare(
-        `SELECT id, kind, scope, title, body, data FROM records WHERE kind IN ('fact','diary','lesson','task','project') ORDER BY rowid`,
+        `SELECT id, 'task' AS kind, scope, title, body, data FROM tasks
+         UNION ALL SELECT id, 'fact', scope, title, body, data FROM facts
+         UNION ALL SELECT id, 'diary', scope, title, body, data FROM diaries
+         UNION ALL SELECT id, 'lesson', scope, title, body, data FROM lessons
+         UNION ALL SELECT id, 'project', scope, title, body, data FROM projects ORDER BY rowid`,
       ).all() as unknown as Array<{ id: string; kind: string; scope: string; title: string; body: string | null; data: string }>;
       const have = new Set(
         (db.prepare("SELECT kind, ref FROM embeddings WHERE kind IN ('fact','diary','lesson','task','project')").all() as unknown as Array<{ kind: string; ref: string }>)

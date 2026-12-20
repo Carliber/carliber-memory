@@ -45,13 +45,60 @@ export function getDb(): DatabaseSync {
   return conn;
 }
 
+/** v7.4 物理分表: 六类记录各一张表(通用列 + STORED 生成列把 data JSON 关键字段展开成真列); 原生列 = data 唯一事实源 */
+export const KIND_TABLES: Record<string, string> = {
+  task: "tasks", fact: "facts", diary: "diaries", lesson: "lessons", project: "projects", note: "notes",
+};
+const GEN = (name: string, path: string, type: string) =>
+  `${name} ${type} GENERATED ALWAYS AS (json_extract(data, '${path}')) STORED`;
+
 function migrate(db: DatabaseSync): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS records (
-    id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL,
+  // v7.4: 六张物理表替代 records 单表(kind 语义由表名承担); 查询字段用生成列直查
+  const common = `id TEXT PRIMARY KEY, scope TEXT NOT NULL, status TEXT NOT NULL,
     title TEXT NOT NULL, body TEXT, data TEXT NOT NULL DEFAULT '{}',
     counters TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT,
-    version INTEGER NOT NULL DEFAULT 1)`);
-  db.exec("CREATE INDEX IF NOT EXISTS ix_records_kind_scope ON records(kind, scope, status)");
+    version INTEGER NOT NULL DEFAULT 1`;
+  db.exec(`CREATE TABLE IF NOT EXISTS tasks (${common},
+    ${GEN("goal", "$.goal", "TEXT")}, ${GEN("priority", "$.priority", "INTEGER")},
+    ${GEN("steps", "$.steps", "TEXT")}, ${GEN("session_keys", "$.session_keys", "TEXT")},
+    ${GEN("project_id", "$.project_id", "INTEGER")}, ${GEN("creator_key", "$.creator_key", "TEXT")},
+    ${GEN("owner_pid", "$.owner_pid", "INTEGER")}, ${GEN("done_at", "$.done_at", "TEXT")})`);
+  db.exec(`CREATE TABLE IF NOT EXISTS facts (${common},
+    ${GEN("tags", "$.tags", "TEXT")}, ${GEN("valid_until", "$.valid_until", "TEXT")},
+    ${GEN("inject", "$.inject", "TEXT")}, ${GEN("origin", "$.origin", "TEXT")},
+    ${GEN("supersedes_of", "$.supersedes_of", "TEXT")})`);
+  db.exec(`CREATE TABLE IF NOT EXISTS diaries (${common},
+    ${GEN("minutes", "$.minutes", "INTEGER")}, ${GEN("task_id", "$.task_id", "TEXT")},
+    ${GEN("local_date", "$.local_date", "TEXT")}, ${GEN("session_key", "$.session_key", "TEXT")},
+    ${GEN("project_id", "$.project_id", "INTEGER")})`);
+  db.exec(`CREATE TABLE IF NOT EXISTS lessons (${common},
+    ${GEN("severity", "$.severity", "TEXT")}, ${GEN("delivery", "$.delivery", "TEXT")},
+    ${GEN("origin", "$.origin", "TEXT")}, ${GEN("trigger", "$.trigger", "TEXT")},
+    ${GEN("promoted_at", "$.promotedAt", "TEXT")}, ${GEN("critical_candidate", "$.criticalCandidate", "INTEGER")})`);
+  db.exec(`CREATE TABLE IF NOT EXISTS projects (${common},
+    ${GEN("ptype", "$.kind", "TEXT")}, ${GEN("names", "$.names", "TEXT")},
+    ${GEN("paths", "$.paths", "TEXT")}, ${GEN("repo", "$.repo", "TEXT")}, ${GEN("cwd", "$.cwd", "TEXT")})`);
+  db.exec(`CREATE TABLE IF NOT EXISTS notes (${common},
+    ${GEN("session_key", "$.sessionKey", "TEXT")}, ${GEN("cwd", "$.cwd", "TEXT")})`);
+  for (const t of Object.values(KIND_TABLES)) db.exec(`CREATE INDEX IF NOT EXISTS ix_${t}_scope ON ${t}(scope, status)`);
+  db.exec("CREATE INDEX IF NOT EXISTS ix_notes_session ON notes(session_key)");
+  // 旧库迁移: records 单表 → 六表(原子事务; 未知 kind 响亮报错不静默丢行; 迁毕 DROP records)
+  const hasRecords = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='records'").get();
+  if (hasRecords) {
+    const kinds = (db.prepare("SELECT DISTINCT kind FROM records").all() as unknown as Array<{ kind: string }>).map((r) => r.kind);
+    const unknown = kinds.filter((k) => !KIND_TABLES[k]);
+    if (unknown.length) throw new Error(`[carliber-memory] 迁移中止: records 含未知 kind ${JSON.stringify(unknown)}(白名单 ${Object.keys(KIND_TABLES).join("/")}), 先人工确认再迁`);
+    db.exec("BEGIN");
+    try {
+      for (const [k, t] of Object.entries(KIND_TABLES)) {
+        db.exec(`INSERT INTO ${t} (id, scope, status, title, body, data, counters, created_at, updated_at, version)
+          SELECT id, scope, status, title, body, data, counters, created_at, updated_at, version FROM records WHERE kind = '${k}'`);
+      }
+      db.exec("DROP TABLE records");
+      db.exec("DROP INDEX IF EXISTS ix_records_kind_scope");
+      db.exec("COMMIT");
+    } catch (e) { db.exec("ROLLBACK"); throw e; }
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, ts TEXT NOT NULL, type TEXT NOT NULL, record_id TEXT, scope TEXT,
     session_key TEXT, actor TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}')`);
@@ -91,8 +138,8 @@ function migrate(db: DatabaseSync): void {
   db.exec("CREATE TABLE IF NOT EXISTS gate_log (id INTEGER PRIMARY KEY, ts TEXT, scope TEXT, title TEXT, reason TEXT)");
   db.exec("CREATE TABLE IF NOT EXISTS action_log (id INTEGER PRIMARY KEY, ts TEXT, scope TEXT, kind TEXT, text TEXT, shown INTEGER NOT NULL DEFAULT 0)");
   db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, val TEXT)");
-  db.exec("INSERT OR IGNORE INTO meta(key, val) VALUES ('schema_version', '7')");
-  db.exec("UPDATE meta SET val = '7' WHERE key = 'schema_version'");
+  db.exec("INSERT OR IGNORE INTO meta(key, val) VALUES ('schema_version', '8')");
+  db.exec("UPDATE meta SET val = '8' WHERE key = 'schema_version'");
   // v7.3 语义向量: embeddings 溯源表 + vec0 虚拟表(rowid 对齐; vec0 rowid 不能用 ? 绑定, 插入一律字面量)
   db.exec(`CREATE TABLE IF NOT EXISTS embeddings (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, ref TEXT NOT NULL,

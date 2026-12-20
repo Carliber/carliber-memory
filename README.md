@@ -1,7 +1,7 @@
 # carliber-memory
 
 Agent 认知存储 **v7**: 接得上(项目任务衔接 + 同目录/同项目最近会话) · 找得到(recall 七类检索: 会话/任务/日记/记忆/教训/项目/对话原文 FTS5, 关键词+语义双路, 改述可命中, 给文件路径不扫目录) · 不再犯(纠正信号引导起草教训, 过门禁即生效, 命中自动注入) · 看得清(每轮对话带模型归属 + 写入记录带 writer_model)。
-**一个内核、三个宿主、一份数据** `~/.local/state/carliber-memory/memory.db`(单库 SQLite WAL; `records` + `events` 事件源可回放可撤销; `messages` 逐轮原文单表 + FTS5 trigram; `embeddings` + `embeddings_vec`(sqlite-vec)语义向量, KNN 双路召回)。
+**一个内核、三个宿主、一份数据** `~/.local/state/carliber-memory/memory.db`(单库 SQLite WAL; 六张记录物理表 tasks/facts/diaries/lessons/projects/notes, data JSON 关键字段以 STORED 生成列展开成真列可直接查; `events` 事件源可回放可撤销; `messages` 逐轮原文单表 + FTS5 trigram; `embeddings` + `embeddings_vec`(sqlite-vec)语义向量, KNN 双路召回)。
 **零远程模型**: 记忆系统自身运行时不发任何外部 HTTP 请求; 判别走本地离线 bge-reranker(缺失即禁用语义通道, 词面/常驻/硬闸不受影响); 语义向量走本地离线 bge-small-zh-v1.5 Q8 512 维(`npm run download-models` 一次性安装, 下载走 hf-mirror; 模型缺失退纯关键词)。
 设计: [docs/DESIGN-v7.md](docs/DESIGN-v7.md)(v6 稿 `docs/DESIGN-v6.md`)、会话上下文 [docs/DESIGN-context.md](docs/DESIGN-context.md)。旧 v5 实现与文档已归档到 `archive/v5/`(不再维护)。
 
@@ -15,14 +15,14 @@ Agent 认知存储 **v7**: 接得上(项目任务衔接 + 同目录/同项目最
 ## 目录
 
 - `extension/core/` — 共享内核(纯函数/无模块级全局; 宿主零判定):
-  `base.ts`(单库 schema/沙箱守卫/指纹/脱敏) · `store.ts`(records/events/revert/meta) · `scope.ts`(项目 ID 唯一作用域) ·
+  `base.ts`(单库 schema/六表拆分/沙箱守卫/指纹/脱敏) · `store.ts`(六表路由/事件回放/undo/meta) · `scope.ts`(项目 ID 唯一作用域) ·
   `lessons.ts`(门禁/通道/配额/升降级/常驻/梳理/否决) · `facts.ts`(facts+diary) · `tasks.ts`(任务台账) ·
   `observe.ts`(SessionState/规则段/信号) · `judge.ts`(本地 bge 判别) · `embedding.ts`(本地 bge-small-zh 语义向量) · `vec.ts`(sqlite-vec 存取/异步队列/回填) · `compile.ts`(装载段 ≤4000 含头尾/尾段锁定) ·
   `snapshot.ts`(装载装配) · `handoff.ts`(交接六字段+项目任务衔接) · `recall.ts`(七类检索) · `prefetch.ts`(自动预取) · `messages.ts`(逐轮原文+模型归属) · `actions.ts`(系统动作推送) · `texts.ts`(5 命令) · `context.ts`(会话上下文笔记/段渲染) · `paths.ts`
 - `extension/index.ts` — pi 宿主(事件接线 + 10 工具) · `extension/settle.mjs` — 退出结账
 - `dsh-plugin/` — DSH 宿主(index/state/tools/commands)
 - `zcode-plugin/` — ZCode 宿主(hooks + mcp-server + commands)
-- `tests/` — 11 组断言(lessons/records/compile/observe/surface/context/v7/panel/autonomy/vec/vec-off) · `probe/` — dsh-smoke / zcode-smoke
+- `tests/` — 13 组断言(lessons/records/compile/observe/surface/context/v7/panel/autonomy/vec/vec-off/migrate/zombie) · `probe/` — dsh-smoke / zcode-smoke
 - `run-tests.sh` — 唯一测试入口(默认 CARLIBER_NO_EMBED=1 跑得快; vec.test.ts 自删该变量真跑模型) · `download-models.mjs` — 一次性语义模型安装
 - `docs/DESIGN-v7.md` · `docs/DESIGN-v6.md` · `docs/DESIGN-context.md` · `archive/v5/`(旧实现/旧文档)
 

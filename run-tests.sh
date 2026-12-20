@@ -7,7 +7,7 @@
 set -u
 set -o pipefail
 cd "$(dirname "$0")"
-LIST="${*:-lessons records compile observe surface context v7 panel autonomy vec vec-off}"
+LIST="${*:-lessons records compile observe surface context v7 panel autonomy vec vec-off migrate zombie}"
 export CARLIBER_TEST=1
 export CARLIBER_AGENTS_MD=/nonexistent-agents.md
 export CARLIBER_NO_EMBED=1  # 默认禁语义通道(快); vec.test.ts 内部自删此变量真跑
