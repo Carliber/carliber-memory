@@ -11,7 +11,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 
-import { resolveScope, projectAction } from "./core/scope.ts";
+import { resolveScope, projectAction, findProjectByName } from "./core/scope.ts";
 import { logAction } from "./core/actions.ts";
 import {
   newSessionState, observeUserMessage, observeToolStart, observeToolEnd,
@@ -28,6 +28,7 @@ import {
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
 import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionTaskSnap, taskCountsText, taskStaleMessage, taskUnregisteredMessage, type TaskSnap } from "./core/tasks.ts";
+import { getDb } from "./core/base.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
   newPanelState, panelAction, panelClick, panelRows, panelScroll, panelView,
@@ -394,10 +395,10 @@ export default function (pi: ExtensionAPI) {
     if (!key) key = `pi-${Date.now()}`;
     const sc = resolveScope(cwd);
     state = newSessionState(key, cwd, sc.scope);
-    // 恢复会话: 身份=本会话还接手的活跃任务的项目(无则空; 新会话进来为空, 首次 add(now)/continue 才定)
+    // 恢复会话: 身份读 sessions 表 focus 持久值(模型判断切换时写入); 新会话/无 focus 值为空——不从 cwd/任务推导
     {
-      const mine = sessionCurrentTasks(key, process.pid).find((t) => t.status === "active");
-      state.projectId = mine?.projectId ?? null;
+      const row = getDb().prepare("SELECT project_id FROM sessions WHERE session_key = ?").get(key) as { project_id: number | null } | undefined;
+      state.projectId = row?.project_id ?? null;
     }
     try { c.ui?.setWidget?.("carliber-dock", undefined); } catch { /* 已被宿主 resetExtensionUI 清除 */ }
     panel = newPanelState(); dockHandle = undefined; dockTui = undefined; dockComp = undefined; dockKey = key; panelOpen = false; remindedTasks.clear(); unregRemindCount = 0;
@@ -717,12 +718,6 @@ export default function (pi: ExtensionAPI) {
       const key = state?.sessionKey ?? "ephemeral";
       const wm = c?.model?.id ?? writerModel();
       const text = executeTaskAction(params, { key, cwd, writerModel: wm, pid: process.pid });
-      // 会话身份=当前执行任务的项目(用户拍板流程: 需求→判断项目→生成任务→执行→划掉):
-      // add(now)/continue 随新任务项目; done/suspend/cancel 后回落本会话下一活跃任务, 无则空; 不从路径/cwd/历史链推导
-      if (state) {
-        const mine = sessionCurrentTasks(state.sessionKey, process.pid).find((t) => t.status === "active");
-        state.projectId = mine?.projectId ?? null;
-      }
       refreshTaskUi(c);
       return { content: [{ type: "text", text }], details: {} };
     },
@@ -731,9 +726,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "project",
     label: "Project Ledger",
-    description: "项目台账。用户告知项目名/中文名/描述/别名时立即 update。action: get(name?) | list | update(name, names?, description?, kind?, repo?, paths?) | add(name, names?, description?, kind?, repo?, paths?) | rm | 字段: names=逗号分隔的所有名称(全量替换, 全部等权); kind=work|personal|infra|misc",
+    description: "项目台账与会话项目切换。用户告知项目名/中文名/描述/别名时立即 update。**会话当前项目独立于任务**(任务挂靠是任务自己的字段, 互不改写): 用户需求指向的项目≠当前会话项目时, 你(模型)先 focus 切换会话当前项目, 之后任务挂靠/装载段显示/dock 都跟着走; 任务 add/done/suspend 永不改会话项目。action: focus(模型判断切换会话当前项目, name 必填) | get(name?) | list | update(name, names?, description?, kind?, repo?, paths?) | add(name, names?, description?, kind?, repo?, paths?) | rm | 字段: names=逗号分隔的所有名称(全量替换, 全部等权); kind=work|personal|infra|misc",
     parameters: Type.Object({
-      action: StringEnum(["get", "list", "update", "add", "rm"] as const, { description: "动作" }),
+      action: StringEnum(["focus", "get", "list", "update", "add", "rm"] as const, { description: "动作; focus=模型判断切换会话当前项目" }),
       name: Type.Optional(Type.String({ description: "项目名/任一叫法" })),
       names: Type.Optional(Type.String({ description: "逗号分隔的全部名称/叫法(全量替换, 等权)" })),
       description: Type.Optional(Type.String({ description: "一句话描述" })),
@@ -744,6 +739,17 @@ export default function (pi: ExtensionAPI) {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const c = ctx as unknown as PiCtx | undefined;
       const cwd = c?.cwd ?? state?.cwd ?? process.cwd();
+      // focus: 模型按用户需求判断的会话项目切换(独立于任务; 写 sessions 表持久, 恢复会话/压缩后仍持有)
+      if (params.action === "focus") {
+        const proj = findProjectByName(params.name ?? "");
+        if (!proj) return { content: [{ type: "text", text: `Error: 未找到项目 "${params.name}"(先 project list 核对名称/又名)` }], details: {} };
+        if (state) {
+          state.projectId = proj.id;
+          try { getDb().prepare("UPDATE sessions SET project_id = ? WHERE session_key = ?").run(proj.id, state.sessionKey); } catch { /* 持久化失败不阻断内存切换 */ }
+        }
+        refreshTaskUi(c);
+        return { content: [{ type: "text", text: `会话当前项目已切换: ${proj.slug} [${proj.kind}]${proj.names.filter((n) => n !== proj.slug).length ? ` (又名: ${proj.names.filter((n) => n !== proj.slug).join(" / ")})` : ""} · 路径: ${proj.paths[0] ?? ""}` }], details: {} };
+      }
       return { content: [{ type: "text", text: projectAction(params, { cwd, scope: state?.scope }) }], details: {} };
     },
   });

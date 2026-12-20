@@ -217,16 +217,17 @@ export function panelView(st: PanelState, w: number, o: PanelOpts, place: PanelP
       st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
       const total = t.steps.length, done = t.steps.filter((s) => s.done).length;
       const cnt = total ? [seg(` [${done}/${total}]`, "muted")] : [];
-      const proj = o.projectId != null ? [seg(`[${projectSlugOf(o.projectId)}] `, "accent")] : [];   // 当前进程的项目(摘要行常驻入口)
+      const proj = o.projectId != null ? [seg(`${projectSlugOf(o.projectId)} `, "accent"), seg("│ ", "dim")] : [seg("│ ", "dim")];   // 项目写到竖线前面(用户拍板: 会话项目与任务分开的视觉表达)
       const cur = t.steps.find((s) => !s.done);   // 正在进行的步骤(第一个未勾)
       const step = cur ? [seg("▸ ", "dim"), seg(cut(cur.text, 28), "muted")] : [];
-      const row = content([seg("▣ ", "accent"), seg(`T${t.id} `, "accent"), ...proj, seg(cut(t.title, Math.max(10, w - 10 - sw(cnt) - sw(proj) - sw(step))), "text"), ...step, ...cnt], w);
+      const projW = sw(proj);   // 项目前缀(名字+竖线)占宽, 从标题截断预算里扣除, 保计数不被挤掉
+      const row = framed(proj[0], [...proj.slice(1), seg("▣ ", "accent"), seg(`T${t.id} `, "accent"), seg(cut(t.title, Math.max(10, w - 10 - sw(cnt) - sw(step) - projW)), "text"), ...step, ...cnt], seg(" │", "dim"), " ", w);
       return { rows: [row], owner: [t.id] };
     }
     st.scroll[place] = { offset: 0, max: 0, viewport: 0 };
-    // 空态一行「[当前项目] 无任务 0/0 无步骤」(仿任务摘要行格式, 当前项目常驻), 点击可开面板看全部(命中判定 panelClick min 态 y=0 → restore)
-    const proj = o.projectId != null ? [seg(`[${projectSlugOf(o.projectId)}] `, "accent")] : [];
-    return { rows: [content([...proj, seg("无任务 0/0 无步骤", "muted")], w)], owner: [null] };
+    // 空态一行: 项目写到竖线前面(会话项目常驻, 与任务分开); 点击可开面板看全部(命中判定 panelClick min 态 y=0 → restore)
+    const proj = o.projectId != null ? [seg(`${projectSlugOf(o.projectId)} `, "accent"), seg("│ ", "dim")] : [seg("│ ", "dim")];
+    return { rows: [framed(proj[0], [...proj.slice(1), seg("无任务 0/0 无步骤", "muted")], seg(" │", "dim"), " ", w)], owner: [null] };
   }
   const contentRows = L.rows.length - 2;
   const viewport = Math.max(1, maxRows - 2);
