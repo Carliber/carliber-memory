@@ -759,18 +759,19 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "retain",
     label: "Retain Fact",
-    description: "把一条以后会用得到的事实/偏好/决策写入记忆库(免审, 直接生效)。只记将来会被用到的(环境/口径/决策/偏好), 不记过程细节; 重复或包含关系的内容自动去重(recall++)不新建。content 一句话; tags 可选; scope 默认当前项目, 'global' 为全局。",
+    description: "把一条以后会用得到的事实/偏好/决策写入记忆库(免审, 直接生效)。只记将来会被用到的(环境/口径/决策/偏好), 不记过程细节; 重复或包含关系的内容自动去重(recall++)不新建。content 一句话; tags 可选; scope 默认当前项目, 'global' 为全局。两维分档(2026-12-20): ①作用域 scope(项目/全局); ②注入方式 inject: 'always'=主动注入(装载段常驻, 每轮自动带, 不参与曝光衰减/预算淘汰) | 默认='recall'(仅召回, 预算装+recall 查)。", 
     parameters: Type.Object({
       content: Type.String({ description: "事实一句话" }),
       tags: Type.Optional(Type.String({ description: "标签, 逗号分隔: preference|env|entity|decision" })),
       scope: Type.Optional(Type.String({ description: "默认当前项目 scope; 'global' 为全局" })),
+      inject: Type.Optional(StringEnum(["always", "recall"] as const, { description: "always=主动注入(常驻装载段); recall=仅召回(默认)" })),
       valid_until: Type.Optional(Type.String({ description: "时效到期时间, ISO 8601" })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const scope = params.scope?.trim() || state?.scope || "none";
       const wm = (ctx as unknown as PiCtx | undefined)?.model?.id ?? writerModel();
-      const r = retainFact(params.content, params.tags ?? null, scope, params.valid_until ?? null, wm);
-      return { content: [{ type: "text", text: r.status === "created" ? `已记住 ${r.id} (${scope})` : `已有相近记忆 ${r.id}, 已强化, 未新建` }], details: {} };
+      const r = retainFact(params.content, params.tags ?? null, scope, params.valid_until ?? null, params.inject, wm);
+      return { content: [{ type: "text", text: r.status === "created" ? `已记住 ${r.id} (${scope}${params.inject === "always" ? ", 主动注入" : ""})` : `已有相近记忆 ${r.id}, 已强化, 未新建` }], details: {} };
     },
   });
 

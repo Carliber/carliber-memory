@@ -15,6 +15,7 @@ export const DIARY_MERGE_WINDOW_MS = 30 * 60 * 1000;
 
 export interface Fact {
   id: string; scope: string; status: string; content: string; tags: string | null;
+  inject: "always" | "recall";   // always=主动注入(装载段常驻, 不参与曝光衰减/预算淘汰); recall=需召回(默认, 预算装+recall 查)
   valid_until: string | null; supersedes_of: string | null; origin: string;
   counters: { recall: number; exposure: number }; created_at: string; updated_at: string | null;
 }
@@ -23,7 +24,8 @@ export function recToFact(r: Rec): Fact {
   const d = r.data ?? {};
   return {
     id: r.id, scope: r.scope, status: r.status, content: r.body ?? r.title,
-    tags: d.tags ?? null, valid_until: d.valid_until ?? null, supersedes_of: d.supersedes_of ?? null,
+    tags: d.tags ?? null, inject: d.inject === "always" ? "always" : "recall",
+    valid_until: d.valid_until ?? null, supersedes_of: d.supersedes_of ?? null,
     origin: String(d.origin ?? "retain"),
     counters: { recall: Number(r.counters?.recall ?? 0), exposure: Number(r.counters?.exposure ?? 0) },
     created_at: r.created_at, updated_at: r.updated_at,
@@ -42,6 +44,8 @@ export function activeFacts(scope: string): Fact[] {
 
 function sortForLoad(list: Fact[]): Fact[] {
   return [...list].sort((a, b) => {
+    const ia = a.inject === "always" ? 0 : 1, ib = b.inject === "always" ? 0 : 1;
+    if (ia !== ib) return ia - ib;   // 主动注入(always)恒排最前, 预算内必装
     const dr = b.counters.recall - a.counters.recall;
     if (dr) return dr;
     const ka = a.updated_at || a.created_at;
@@ -50,9 +54,9 @@ function sortForLoad(list: Fact[]): Fact[] {
   });
 }
 
-/** 曝光衰减: 本项目 facts 装载 ≥30 次仍零召回 -> 转按需(不装载可 recall 不删); global 恒装载 */
+/** 曝光衰减: 本项目 facts 装载 ≥30 次仍零召回 -> 转按需(不装载可 recall 不删); global 恒装载; inject=always 免衰减(主动注入) */
 export function factsForLoad(scope: string): Fact[] {
-  return activeFacts(scope).filter((f) => f.scope === "global" || f.counters.recall > 0 || f.counters.exposure < FACT_EXPOSURE_MAX);
+  return activeFacts(scope).filter((f) => f.inject === "always" || f.scope === "global" || f.counters.recall > 0 || f.counters.exposure < FACT_EXPOSURE_MAX);
 }
 
 export function factsBudgeted(scope: string, maxChars = FACTS_LOAD_BUDGET): { list: Fact[]; hidden: number } {
@@ -86,7 +90,7 @@ export function searchFacts(kw: string): Fact[] {
 }
 
 /** retain: 子串去重(完全相同/一方包含 -> 旧条 recall++ 不新建) */
-export function retainFact(content: string, tags: string | null, scope: string, validUntil: string | null, writerModel?: string): { status: "created" | "dup"; id: string } {
+export function retainFact(content: string, tags: string | null, scope: string, validUntil: string | null, inject?: "always" | "recall", writerModel?: string): { status: "created" | "dup"; id: string } {
   const c = content.trim();
   for (const f of activeFacts(scope)) {
     const old = f.content.trim();
@@ -98,7 +102,7 @@ export function retainFact(content: string, tags: string | null, scope: string, 
   const id = `f:${now().replace(/[-:TZ.]/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`;
   insertRec({
     id, kind: "fact", scope, status: "active", title: c.slice(0, 80), body: c,
-    data: { tags, valid_until: validUntil, supersedes_of: null, origin: "retain", ...(writerModel ? { writer_model: writerModel } : {}) },
+    data: { tags, valid_until: validUntil, inject: inject ?? "recall", supersedes_of: null, origin: "retain", ...(writerModel ? { writer_model: writerModel } : {}) },
     counters: { recall: 0, exposure: 0 }, actor: "agent",
   });
   return { status: "created", id };

@@ -62,20 +62,22 @@ export function registerTools(ctx) {
 
   ctx.tools.register({
     name: "retain",
-    description: "把一条以后会用得到的事实/偏好/决策写入记忆库(免审, 直接生效)。重复或包含关系自动去重不新建。content 一句话; tags 可选; scope 默认当前项目, 'global' 为全局。",
+    description: "把一条以后会用得到的事实/偏好/决策写入记忆库(免审, 直接生效)。重复或包含关系自动去重不新建。content 一句话; tags 可选; scope 默认当前项目, 'global' 为全局。两维分档: ①scope(项目/全局); ②inject: 'always'=主动注入(常驻装载段) | 默认仅召回。",
     parameters: {
       type: "object", additionalProperties: false, required: ["content"],
       properties: {
         content: { type: "string" }, tags: { type: "string" },
-        scope: { type: "string" }, valid_until: { type: "string" },
+        scope: { type: "string" }, inject: { type: "string", enum: ["always", "recall"] },
+        valid_until: { type: "string" },
       },
     },
     output: OUT_TEXT,
     async execute(args, exec) {
       const st = getSt(exec?.agent);
       const scope = String(args.scope ?? "").trim() || st?.scope || "none";
-      const r = retainFact(String(args.content ?? ""), args.tags ?? null, scope, args.valid_until ?? null, st?.currentModel);
-      return { text: r.status === "created" ? `已记住 ${r.id} (${scope})` : `已有相近记忆 ${r.id}, 已强化, 未新建` };
+      const inject = args.inject === "always" || args.inject === "recall" ? args.inject : undefined;
+      const r = retainFact(String(args.content ?? ""), args.tags ?? null, scope, args.valid_until ?? null, inject, st?.currentModel);
+      return { text: r.status === "created" ? `已记住 ${r.id} (${scope}${inject === "always" ? ", 主动注入" : ""})` : `已有相近记忆 ${r.id}, 已强化, 未新建` };
     },
   });
 

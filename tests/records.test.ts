@@ -157,6 +157,12 @@ F.markFactsLoaded([fExp.id]);
 t("facts 曝光满 30 次且零召回 -> 转按需(不装载不删)", !F.factsForLoad(`p:${pidA}`).some((f) => f.id === fExp.id) && !!ST.getRec(fExp.id));
 F.markFactsRecalled([fExp.id]);
 t("facts recall 一次即恢复装载", F.factsForLoad(`p:${pidA}`).some((f) => f.id === fExp.id));
+// ---- inject 两维: always(主动注入, 免衰减) vs recall(默认, 仅召回) ----
+const fAlways = F.retainFact("主动注入专用事实: 常驻装载段不衰减", null, `p:${pidA}`, null, "always");
+F.markFactsLoaded(Array(35).fill(fAlways.id));   // 曝光 35 次零召回(超衰减线)
+t("inject=always: 曝光超线仍装载(免衰减)+恒排 facts 首位", F.factsForLoad(`p:${pidA}`).some((f) => f.id === fAlways.id)
+  && F.factsBudgeted(`p:${pidA}`).list[0]?.id === fAlways.id, JSON.stringify(F.factsBudgeted(`p:${pidA}`).list.map((f) => f.id)));
+t("inject 默认 recall: 新建后 data.inject 为 recall(仅召回档)", ST.getRec(f1.id)!.data!.inject === "recall");
 const fPast = F.retainFact("已过期事实条目", null, `p:${pidA}`, new Date(Date.now() - 1000).toISOString());
 t("facts valid_until 到期退出装载", !F.activeFacts(`p:${pidA}`).some((f) => f.id === fPast.id));
 const fOld = F.retainFact("旧事实内容甲乙", null, `p:${pidA}`, null);

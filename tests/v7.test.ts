@@ -143,7 +143,7 @@ const outT = R.searchAll("会话文件测试任务", { scope: `p:${pid}` });
 t("A32: recall 任务行含 jsonl 绝对路径", outT.includes("【任务】") && outT.includes(jp), outT.slice(0, 200));
 t("A31: agent 写入 task/retain 带 writer_model", (() => {
   const task = ST.listRecs("task").find((r) => r.title.includes("v7 会话文件测试任务"));
-  const factR = F.retainFact("v7 writer_model 探针事实", null, `p:${pid}`, null, "glm-5.3");
+  const factR = F.retainFact("v7 writer_model 探针事实", null, `p:${pid}`, null, undefined, "glm-5.3");
   const fact = ST.getRec(factR.id);
   return task?.data?.writer_model === "glm-5.3" && fact?.data?.writer_model === "glm-5.3";
 })());
