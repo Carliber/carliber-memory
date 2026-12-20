@@ -64,6 +64,8 @@ const remindedTasks = new Set<number>();
 // 终端行数: 由 dock 的 visible(tw, th) 回调每帧更新(宿主每个渲染周期都调); 40 = 未知时的常见值
 let termRows = 40;
 let compactInstructions: string | undefined;
+// 压缩看门狗: 任意压缩路径超 60s 未完成(网络/429 重试长尾)时提前告知 Esc 自救
+let compactWatchdog: ReturnType<typeof setTimeout> | undefined;
 // 自主模式(判定在 core/autonomy.ts): 右下角浮层开关 + 空闲时检测「是否继续」自动注入
 let autonomyOn = false;         // 开关态(session_start 从 meta 恢复, 点击浮层切换并持久化)
 let autoChain = 0;              // 连续自动继续次数(用户真实输入清零; 达 AUTONOMY_MAX_CHAIN 停)
@@ -418,7 +420,16 @@ export default function (pi: ExtensionAPI) {
     try { if (lessonSweepDue(sc.scope)) lessonSweep(sc.scope); } catch { /* 梳理失败不阻断 */ }
   });
 
-  pi.on("session_before_compact", async () => { if (state) state.compacting = true; });
+  pi.on("session_before_compact", async (_event, ctx) => {
+    if (state) state.compacting = true;
+    // 看门狗: 手动/自动/轮间全路径覆盖; 压缩锁会拦扩展命令提交并报 Cannot submit, 超时前告知自救口
+    if (compactWatchdog) clearTimeout(compactWatchdog);
+    compactWatchdog = setTimeout(() => {
+      try {
+        (ctx as unknown as PiCtx).ui?.notify?.("压缩超 60s 未完成(网络重试中): 普通消息会排队稍候; /命令会报 Cannot submit; 按 Esc 中止压缩立即解锁", "warning");
+      } catch { /* 忽略 */ }
+    }, 60_000);
+  });
   // 模型切换跟踪(model_select): agent 写入记录带 writer_model
   pi.on("model_select", async (event) => {
     const e = event as { model?: { id?: string } };
@@ -427,6 +438,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_compact", async (_event, ctx) => {
     pendingCompact = false;
     compactInstructions = undefined;
+    if (compactWatchdog) { clearTimeout(compactWatchdog); compactWatchdog = undefined; }
     lastAssistantText = ""; // 压缩后旧 assistant 文本作废: 防自主判定用压缩前残留误推
     if (!state) return;
     state.injectedCount = {};
@@ -461,6 +473,7 @@ export default function (pi: ExtensionAPI) {
     if (state) state.compacting = false;
     pendingCompact = false;
     compactInstructions = undefined;
+    if (compactWatchdog) { clearTimeout(compactWatchdog); compactWatchdog = undefined; }
     const e = event as { aborted?: boolean; errorMessage?: string };
     if (!e.aborted) {
       try { (ctx as unknown as PiCtx).ui?.notify?.(`carliber-memory: 压缩失败: ${e.errorMessage ?? "未知错误"}`, "error"); } catch { /* 忽略 */ }
