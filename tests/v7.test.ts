@@ -310,6 +310,14 @@ t("T16: 预取含本会话+死会话对话, 活会话不注入", (pfT16 ?? "").i
   const anchor = A2.compactUserInputsAnchor(["问 a", "改 b"], kT35);
   t("T35: 用户输入锚含条目+查库方法(session_key/role)", anchor.includes("1. 问 a") && anchor.includes("2. 改 b") && anchor.includes("session_key") && anchor.includes("role='user'"), anchor.slice(0, 120));
   t("T35: 空输入返回空串(不注空段)", A2.compactUserInputsAnchor([], kT35) === "");
+  const T2 = await import("../extension/core/tasks.ts");
+  T2.executeTaskAction({ action: "add", title: "t35 压缩任务锚任务甲", steps: ["甲一"], when: "now" }, { key: kT35, cwd: "/tmp" });
+  T2.executeTaskAction({ action: "add", title: "t35 压缩任务锚任务乙", steps: ["乙一", "乙二"], when: "later" }, { key: kT35, cwd: "/tmp" });
+  const recent = T2.recentSessionTasks(kT35, 2);
+  t("T35: recentSessionTasks 取本会话最近 2 个(active+queued)", recent.length === 2 && recent[0].title.includes("任务甲") && recent[0].status === "active" && recent[1].title.includes("任务乙") && recent[1].status === "queued", JSON.stringify(recent));
+  const tAnchor = A2.compactTasksAnchor(recent);
+  t("T35: 任务锚含任务号+状态+进度+查明细方法", tAnchor.includes("T" + recent[1].id) && tAnchor.includes("任务乙") && tAnchor.includes("[0/2]") && tAnchor.includes("tasks 表") && tAnchor.includes("recall"), tAnchor.slice(0, 150));
+  t("T35: 空任务返回空串", A2.compactTasksAnchor([]) === "");
 }
 
 console.log(`\nv7: ${pass} passed, ${fail} failed`);

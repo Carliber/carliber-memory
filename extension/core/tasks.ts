@@ -80,6 +80,14 @@ export function reclaimDeadOwners(cur: { key: string; pid?: number; alive?: (pid
   return out;
 }
 
+/** 本会话最近 n 个任务(任意状态含归档, rowid 序=接手/创建最近; 压缩恢复锚用): [{id,title,status,done,total}] */
+export function recentSessionTasks(key: string, n = 2): Array<{ id: number; title: string; status: string; done: number; total: number }> {
+  return listRecs("task").map(recToTask)
+    .filter((t) => t.sessionKeys.includes(key) || t.creatorKey === key)
+    .slice(-n)
+    .map((t) => ({ id: t.id, title: t.title, status: t.status, done: t.steps.filter((s) => s.done).length, total: t.steps.length }));
+}
+
 export function listTasks(pid?: number | null, all = false, o: ListOpts = {}): Task[] {
   const cur = o.projectId ?? null;
   const mine = (t: Task): boolean => !!o.key && t.status === "active" && t.sessionKeys.includes(o.key);

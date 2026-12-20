@@ -90,6 +90,14 @@ export function compactUserInputsAnchor(userInputs: string[], selfKey: string): 
   return `\n[本会话最近 ${userInputs.length} 条用户输入 — 压缩挤掉的历史, 依此对齐用户意图]\n${lines}\n[查更多历史: recall 工具查对话原文; 或 sqlite 查 ~/.local/state/carliber-memory/memory.db 的 messages 表(WHERE session_key='${selfKey}' AND role='user' ORDER BY seq, 全量在库)]`;
 }
 
+/** 压缩后任务锚: 本会话最近 n 个任务名(任意状态含归档) + 查任务明细方法 */
+export function compactTasksAnchor(tasks: Array<{ id: number; title: string; status: string; done: number; total: number }>): string {
+  if (!tasks.length) return "";
+  const mark = (s: string) => s === "active" ? "▣" : s === "queued" ? "▦" : s === "done" ? "✓" : s === "cancelled" ? "✗" : "·";
+  const lines = tasks.map((t) => `${mark(t.status)} T${t.id} ${t.status === "done" ? "已完成" : t.status === "cancelled" ? "已作废" : t.status === "queued" ? "排队中" : "进行中"} · ${t.title} [${t.done}/${t.total}]`).join("\n");
+  return `\n[本会话最近 ${tasks.length} 个任务]\n${lines}\n[任务明细: recall 查任务台账 / task 工具 list(接手后 step 逐步划) / sqlite 查 tasks 表(id='T<n>', steps/进度在 data JSON, 状态 status 列)]`;
+}
+
 export function getAutonomy(): boolean {
   try { return metaGet("autonomy:on") === "1"; } catch { return false; }
 }

@@ -27,7 +27,7 @@ import {
   lessonSweep, lessonSweepDue, applySemanticOutcome, searchLessons,
 } from "./core/lessons.ts";
 import { activeFacts, archiveFact, diaryAction, resolveConflict, retainFact, searchFacts } from "./core/facts.ts";
-import { executeTaskAction, reclaimDeadOwners, sessionCurrentTasks, sessionTaskSnap, taskCountsText, taskStaleMessage, taskUnregisteredMessage, type TaskSnap } from "./core/tasks.ts";
+import { executeTaskAction, reclaimDeadOwners, recentSessionTasks, sessionCurrentTasks, sessionTaskSnap, taskCountsText, taskStaleMessage, taskUnregisteredMessage, type TaskSnap } from "./core/tasks.ts";
 import { getDb } from "./core/base.ts";
 import {
   DOCK_MIN_TERM_COLS, DOCK_OVERLAY_SIZE, DOCK_WIDTH, DIALOG_OVERLAY_SIZE, dockMaxRows, dialogMaxRows, WHEEL_LINES,
@@ -42,7 +42,7 @@ import {
   addContextNote, listContextNotes, removeContextNote, clearContextNotes, renderContextSection,
 } from "./core/context.ts";
 import {
-  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, buildThinkLangSection, compactResumePrompt, compactUserInputsAnchor, getAutonomy, isMostlyEnglish, setAutonomy,
+  AUTONOMY_MAX_CHAIN, AUTONOMY_TAG, autoContinueDecision, autonomyPrompt, buildThinkLangSection, compactResumePrompt, compactUserInputsAnchor, compactTasksAnchor, getAutonomy, isMostlyEnglish, setAutonomy,
 } from "./core/autonomy.ts";
 
 const SETTLE_SCRIPT = fileURLToPath(new URL("./settle.mjs", import.meta.url));
@@ -443,7 +443,7 @@ export default function (pi: ExtensionAPI) {
     // 压缩恢复(修「压缩完罢工」): 本会话有进行中任务 → 注入续跑锚(任务号/进度/当前步骤)+用户输入锚(最近 20 条+查库方法);
     // 自主模式 ON → 走 sendUserMessage(真用户消息, 直接驱动续跑); OFF → 素材注入(sendMessage, 打不打继续由用户说了算); 无任务也注入用户输入锚
     try {
-      const anchorExtra = compactUserInputsAnchor(recentUserInputs(state.sessionKey, 20), state.sessionKey);
+      const anchorExtra = compactUserInputsAnchor(recentUserInputs(state.sessionKey, 20), state.sessionKey) + compactTasksAnchor(recentSessionTasks(state.sessionKey, 2));
       const mine = sessionCurrentTasks(state.sessionKey, process.pid).find((t) => t.status === "active");
       if (mine) {
         const payload = compactResumePrompt(mine) + anchorExtra;
