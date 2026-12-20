@@ -285,7 +285,7 @@ export default function (pi: ExtensionAPI) {
     } catch { /* widget 失败不阻断 */ }
   };
 
-  /** 任务动作后同步会话当前项目(回落链在 core/tasks.ts sessionProject: 任务历史→日记→cwd; 任务归档不丢身份) */
+  /** 会话当前项目独立于任务(用户拍板): 任务动作不碰会话身份; 身份源见 sessionProject 的显式/话题通道 */
   const syncSessionProject = (): void => {
     if (state) state.projectId = sessionProject(state.sessionKey, process.pid, state.cwd);
   };
@@ -658,7 +658,6 @@ export default function (pi: ExtensionAPI) {
     if (!state) return;
     const st = state;
     const c = ctx as unknown as PiCtx | undefined;
-    syncSessionProject();   // 任务可能经命令/其他通道变更: 每轮结束同步会话当前项目(排序用)
     refreshStatus(c);
     refreshTaskUi(c);
     const due = collectEnd(st);
@@ -719,7 +718,6 @@ export default function (pi: ExtensionAPI) {
       const key = state?.sessionKey ?? "ephemeral";
       const wm = c?.model?.id ?? writerModel();
       const text = executeTaskAction(params, { key, cwd, writerModel: wm, pid: process.pid });
-      syncSessionProject();
       refreshTaskUi(c);
       return { content: [{ type: "text", text }], details: {} };
     },
