@@ -11,7 +11,7 @@ import * as BASE from "./base.ts";
 import { getRec, insertRec, listRecs, nextSeq, updateRec, type Rec } from "./store.ts";
 
 export interface Project {
-  id: number; slug: string; kind: string; description: string; names: string[]; paths: string[]; repo: string; cwd: string; last_active_at: string | null;
+  id: number; slug: string; kind: string; description: string; names: string[]; paths: string[]; repo: string; cws: string[]; last_active_at: string | null;
 }
 
 export const PROJECT_KINDS = ["work", "personal", "infra", "misc"];
@@ -32,7 +32,7 @@ export function recToProject(r: Rec): Project {
     names,
     paths: Array.isArray(d.paths) ? d.paths.map(String) : [],
     repo: String(d.repo ?? ""),
-    cwd: String(d.cwd ?? ""),
+    cws: Array.isArray(d.cws) ? d.cws.map(String).filter(Boolean) : (d.cwd ? [String(d.cwd)] : []),   // 多活工作目录(用户拍板 2026-12-20「允许两个 cwd」; 兼容旧单 cwd 字段)
     last_active_at: d.last_active_at ? String(d.last_active_at) : (r.updated_at ?? null),
   };
 }
@@ -54,19 +54,30 @@ export function findProjectByName(name: string): Project | undefined {
 
 export function upsertProject(
   slug: string,
-  patch: { kind?: string; description?: string; names?: string[]; aliases?: string[]; paths?: string[]; repo?: string; cwd?: string } = {},
+  patch: { kind?: string; description?: string; names?: string[]; aliases?: string[]; paths?: string[]; repo?: string; cws?: string[] } = {},
 ): number {
   const namesIn = patch.names ?? patch.aliases;
-  const hit = listProjects().find((p) => p.slug === slug);
+  // 查重链(用户拍板 2026-12-20: 一个项目绝两条记录): slug > 已知目录命中(paths/cws, 同目录=同项目归并) > repo;
+  // 不限 status——archived 也参与, 命中即复活(防「归档→重注册」分裂出第二条, p:4/p:5 事故根因)
+  const all = listRecs("project").map(recToProject);
+  const pl = (s: string) => s.trim().toLowerCase().replace(/\\/g, "/").replace(/\/+$/, "");
+  const hit = all.find((p) => p.slug === slug)
+    ?? all.find((p) => (patch.paths ?? []).some((n) => [...p.paths, ...p.cws].filter(Boolean).some((o) => pl(n) === pl(o))))
+    ?? (patch.repo ? all.find((p) => p.repo && p.repo === patch.repo) : undefined);
   if (hit) {
     const r = getRec(`p:${hit.id}`)!;
+    // paths/cws 合并语义(目录移动/改名老数据不丢): 新值头插+旧值保留(norm 去重, ≤5 防膨胀); cws=活工作目录(可多个)
+    const merge = (fresh: string[], old: string[]) => [...fresh.filter(Boolean), ...old.filter((o) => !fresh.some((n) => pl(n) === pl(o)))].slice(0, 5);
+    const paths = patch.paths?.length ? merge(patch.paths, hit.paths) : hit.paths;
+    const freshCws = patch.cws?.length ? patch.cws : (patch.paths ?? []);   // 显式 cws 或目录移动(paths)→新路径入活 cwd(新目录=活的)
+    const cws = freshCws.length ? merge(freshCws, hit.cws) : hit.cws;
     const d = {
       ...r.data, kind: patch.kind ?? hit.kind, description: patch.description ?? hit.description,
-      names: namesIn ?? hit.names.filter((n) => n !== hit.slug), paths: patch.paths ?? hit.paths,
-      repo: patch.repo ?? hit.repo, cwd: patch.cwd ?? hit.cwd, last_active_at: BASE.now(),
+      names: namesIn ?? hit.names.filter((n) => n !== hit.slug), paths, cws,
+      repo: patch.repo ?? hit.repo, last_active_at: BASE.now(),
     };
-    delete d.aliases;
-    updateRec(r.id, { data: d, ...(patch.description !== undefined ? { body: patch.description } : {}) }, { type: "record.status", actor: "user" });
+    delete d.aliases; delete d.cwd;   // 单 cwd 旧字段退役, 读侧已兼容
+    updateRec(r.id, { data: d, ...(r.status === "archived" ? { status: "active" } : {}), ...(patch.description !== undefined ? { body: patch.description } : {}) }, { type: "record.status", actor: "user" });   // r=Rec(含 status); hit=Project 无 status
     return hit.id;
   }
   const id = nextSeq("project_seq");
@@ -75,7 +86,7 @@ export function upsertProject(
     body: patch.description ?? null,
     data: {
       kind: patch.kind ?? "misc", description: patch.description ?? "",
-      names: namesIn ?? [], paths: patch.paths ?? [], repo: patch.repo ?? "", cwd: patch.cwd ?? "", last_active_at: BASE.now(),
+      names: namesIn ?? [], paths: patch.paths ?? [], cws: patch.cws ?? [], repo: patch.repo ?? "", last_active_at: BASE.now(),
     },
     counters: {}, actor: "user",
   });
@@ -119,7 +130,7 @@ export function resolveProject(cwd: string): Project | null {
     const by = listProjects().find((p) => p.slug.toLowerCase() === rn || p.names.some((a) => a.toLowerCase() === rn));
     if (by) return by;
   }
-  const byCwd = listProjects().find((p) => p.cwd && norm(p.cwd) === c);
+  const byCwd = listProjects().find((p) => p.cws.some((x) => x && norm(x) === c));
   return byCwd ?? null;
 }
 
@@ -176,7 +187,7 @@ export function projectLoadLine(projectId?: number | null): string {
   if (!proj) return `${total}\n会话项目未定 — 进会话为空, 只由 project focus 切换(模型按用户需求判断调用); focus 后装载段/dock/归档跟着走`;
   const others = proj.names.filter((n) => n !== proj.slug);
   const base = `当前项目: ${proj.slug} [${proj.kind}]`;
-  const path0 = proj.paths[0] ?? proj.cwd ?? "";
+  const path0 = proj.cws[0] ?? proj.paths[0] ?? "";
   const avail = PROJECT_LINE_BUDGET - total.length - 1;
   const trimTo = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, Math.max(0, n - 1))}…`);
   let desc = proj.description ? ` — ${proj.description}` : "";
@@ -221,7 +232,7 @@ export function projectAction(p: ProjectToolParams, ctx: { cwd?: string; scope?:
   if (action === "get") {
     const pr = p.name ? findProjectByName(p.name) : (listProjects().find((x) => ctx.scope === `p:${x.id}`) ?? resolveProject(ctx.cwd ?? ""));
     if (!pr) return p.name ? `Error: 无项目 ${p.name}` : "当前目录未注册项目";
-    return `${fmt(pr)}\n  paths: ${pr.paths.join(", ") || "(无)"}\n  cwd: ${pr.cwd || "(无)"}`;
+    return `${fmt(pr)}\n  paths: ${pr.paths.join(", ") || "(无)"}\n  cws: ${pr.cws.join(", ") || "(无)"}`;
   }
   if (action === "add") {
     const name = (p.name ?? "").trim();
@@ -230,7 +241,7 @@ export function projectAction(p: ProjectToolParams, ctx: { cwd?: string; scope?:
     const kind = p.kind && PROJECT_KINDS.includes(p.kind) ? p.kind : "misc";
     upsertProject(name, {
       kind, description: p.description ?? "", names: csv(p.names) ?? [], paths: csv(p.paths) ?? [],
-      repo: p.repo ?? "", cwd: ctx.cwd ?? "",
+      repo: p.repo ?? "", cws: csv(p.paths) ?? [],   // cws=注册时的每条路径都是活工作目录(多 cwd, 用户拍板); 不写会话 cwd(防脏)
     });
     return `已注册项目 ${name} [${kind}]`;
   }

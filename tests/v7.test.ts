@@ -57,6 +57,25 @@ t("A19: 无会话项目 → 占位行教 focus(不再 cwd 兜底)", SC.projectLo
 const open = SN.buildOpenSection({ scope: `p:${pid}`, projectId: pid, sessionKey: "sV7", cwd: "/tmp/v7/hmisService" });
 t("A19: 装载段含 [项目台账] 当前项目行", open.text.includes("[项目台账]") && open.text.includes("当前项目: hmisService"));
 
+// ---------- A19+: 一项目绝两条(查重链+复活+多 cwd, 用户拍板 2026-12-20; p:4/p:5 分裂事故) ----------
+{
+  const before = SC.listProjects().length;
+  SC.upsertProject("soul-dup-test", { kind: "misc", paths: ["/tmp/v7/dup1"], cws: ["/tmp/v7/dup1"] });
+  SC.projectAction({ action: "rm", name: "soul-dup-test" });
+  const revived = SC.upsertProject("soul-dup-test", { kind: "work" });
+  t("A19+: rm 归档后同名 add → 复活不新建(一项目绝两条)", SC.listProjects().filter((p) => p.slug === "soul-dup-test").length === 1 && SC.listProjects().length === before + 1 && SC.getProject(revived)?.kind === "work");
+  const merged = SC.upsertProject("other-name-same-dir", { paths: ["/tmp/v7/dup1"] });
+  t("A19+: 同目录不同名注册 → 归并到既有项目(不新建)", merged === revived && SC.listProjects().length === before + 1);
+  SC.upsertProject("soul-dup-test", { paths: ["/tmp/v7/dup2"] });
+  const pr = SC.getProject(revived)!;
+  t("A19+: 目录移动 update → 新路径头插+旧路径保留(老数据不丢)", pr.paths[0] === "/tmp/v7/dup2" && pr.paths.includes("/tmp/v7/dup1"));
+  t("A19+: cws=多活工作目录(注册全量+合并保留)", pr.cws.includes("/tmp/v7/dup1") && pr.cws.includes("/tmp/v7/dup2"));
+  const byRepo = SC.upsertProject("repo-merge-test", { repo: "svn://svn.example/hmis" });
+  t("A19+: repo 命中归并(同 repo=同项目, 不新建)", byRepo === pid && SC.listProjects().length === before + 1);
+  const allSlugs = SC.listProjects().map((p) => p.slug);
+  t("A19+: 全库无同 slug 双活记录", allSlugs.every((s, i) => allSlugs.indexOf(s) === i));
+}
+
 // ---------- A21 diary 只装本 scope ----------
 const pidB = SC.upsertProject("otherproj-v7", { kind: "personal" });
 F.addDiary({ key: "sA", projectId: pid, title: "本项目日记甲乙", outcome: "ok" });

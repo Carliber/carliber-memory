@@ -185,7 +185,7 @@ export function foreignWriteMessage(state: SessionState, path: string): string |
   if (!low) return null;
   const projects = listProjects();
   const owner = projects.find((pr) => {
-    const bases = [...pr.paths, ...(pr.cwd ? [pr.cwd] : [])].map(norm).filter(Boolean);
+    const bases = [...pr.paths, ...pr.cws].map(norm).filter(Boolean);
     return bases.some((b) => low === b || low.startsWith(`${b}/`));
   });
   if (!owner || owner.id === state.projectId || state.foreignWarned.includes(owner.slug)) return null;
